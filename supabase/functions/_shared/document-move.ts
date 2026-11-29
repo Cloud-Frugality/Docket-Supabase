@@ -71,12 +71,20 @@ export function moveTargets(
     .sort(byName);
 }
 
-/** Why a file can't leave the client or engagement it is on, or null when it can. */
-export function leaveRefusal(file: { archived: boolean; onHold: boolean; retainUntil: string | null }, today: string): string | null {
+/**
+ * Why a file can't leave the client or engagement it is on, or null when it can.
+ * `versions` is every version of it: one held or retained version keeps them all,
+ * since they move together and the move clears their retention.
+ */
+export function leaveRefusal(
+  file: { archived: boolean },
+  versions: { onHold: boolean; retainUntil: string | null }[],
+  today: string,
+): string | null {
   if (file.archived) return "A removed file can't be moved. Restore it first.";
-  if (file.onHold) return "This file is on hold, so it stays where it is filed.";
-  if (file.retainUntil && file.retainUntil > today) {
-    return `This file is retained until ${file.retainUntil}, so it stays where it is filed until then.`;
-  }
+  if (versions.some((v) => v.onHold)) return "This file is on hold, so it stays where it is filed.";
+  // The latest date any version is kept until.
+  const until = versions.reduce((latest, v) => (v.retainUntil && v.retainUntil > latest ? v.retainUntil : latest), "");
+  if (until > today) return `This file is retained until ${until}, so it stays where it is filed until then.`;
   return null;
 }

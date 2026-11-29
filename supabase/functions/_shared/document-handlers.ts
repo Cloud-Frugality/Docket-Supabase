@@ -384,6 +384,12 @@ export async function handleRegisterDocument(
   const denied = await cfg.checkAccess(entityId, "write");
   if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
 
+  // A path that is already a file's is that file, not a new upload. Refused here,
+  // before any of the clean-ups below could delete what it holds.
+  const { data: claimed, error: claimedError } = await serviceClient.from(cfg.table).select("id").eq("storage_path", path).limit(1).maybeSingle();
+  if (claimedError) return internalError(request, claimedError, `read ${cfg.entityLabel} document`);
+  if (claimed) return jsonResponse({ error: "That upload does not belong to this record." }, request, 400);
+
   // A new file can go straight into a folder of its record. A new version
   // stays where the file already is.
   let folderId: string | null = null;

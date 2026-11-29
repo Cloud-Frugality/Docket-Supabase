@@ -1354,8 +1354,12 @@ async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
   }
 
   const today = appToday(new Date(), (await loadOrgLocale(serviceClient)).timeZone);
+  // Every version goes with it, so every version is asked, not only the one named.
+  const held = await serviceClient.from(file.table).select("on_hold, retain_until").eq("family_id", row.family_id);
+  if (held.error) return internalError(request, held.error, "read document versions");
   const stuck = leaveRefusal(
-    { archived: !!row.archived_at, onHold: row.on_hold === true, retainUntil: typeof row.retain_until === "string" ? row.retain_until : null },
+    { archived: !!row.archived_at },
+    ((held.data ?? []) as Row[]).map((v) => ({ onHold: v.on_hold === true, retainUntil: typeof v.retain_until === "string" ? v.retain_until : null })),
     today,
   );
   if (stuck) return jsonResponse({ error: stuck }, request, 400);
