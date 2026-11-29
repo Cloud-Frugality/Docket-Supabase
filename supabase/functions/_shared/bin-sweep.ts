@@ -1,6 +1,7 @@
 import type { ServiceClient } from "./service-client.ts";
 import { binCutoff } from "./document-rules.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
+import { checkoutCutoff } from "./document-checkout.ts";
 
 // Where removed files live, and the bucket their bytes are in.
 // `held` reads the hold on the place above each file, so one under a held
@@ -134,4 +135,20 @@ export async function sweepOrphans(serviceClient: ServiceClient, now: Date): Pro
     console.error("unfiled upload sweep", error);
   }
   return removed;
+}
+
+/**
+ * Clears check-outs that have lapsed (older than eight hours). They already
+ * count as none; this only keeps the table small. Returns how many went; a
+ * failure is logged and counts as none.
+ */
+export async function sweepCheckouts(serviceClient: ServiceClient, now: Date): Promise<number> {
+  try {
+    const { data, error } = await serviceClient.from("document_checkouts").delete().lt("at", checkoutCutoff(now)).select("family_id");
+    if (error) throw error;
+    return (data ?? []).length;
+  } catch (error) {
+    console.error("check-out sweep", error);
+    return 0;
+  }
 }

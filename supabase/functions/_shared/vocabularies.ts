@@ -20,7 +20,7 @@ export const INDUSTRIES = [
 // Clients archive rather than carry a status, and engagement types are rows
 // in engagement_types, so neither has a vocabulary here.
 
-// Bug logging (keep in step with the Windows app)
+// The areas of the app, which feature requests are filed against.
 export const BUG_LOCATIONS = [
   "Sign In",
   "Navigation / Shell",
@@ -33,26 +33,8 @@ export const BUG_LOCATIONS = [
   "Other",
 ] as const;
 
-export const DEFECT_TYPES = [
-  "Functionality",
-  "Usability",
-  "UI / Visual",
-  "Performance",
-  "Data / Incorrect Values",
-  "Security",
-  "Compatibility",
-  "Other",
-] as const;
-
-export const BUG_SEVERITIES = ["Low", "Medium", "High", "Critical"] as const;
-export const BROWSERS = ["Chrome", "Edge", "Firefox", "Safari", "Other"] as const;
-// Server-side only: no UI changes a bug's status yet, so there's no client
-// copy.
-export const BUG_STATUSES = ["Open", "In Progress", "Re-test", "Closed"] as const;
-
-// Feature requests (keep in step with the Windows app). They share the
-// area vocabulary with bugs: feature_request_administration uses
-// BUG_LOCATIONS directly.
+// Feature requests (keep in step with the Windows app). Their areas are
+// BUG_LOCATIONS, above.
 export const FEATURE_TYPES = [
   "New Feature",
   "Enhancement",
@@ -90,9 +72,8 @@ export const ACCESS_NO_OWN_ENTITIES = ["Bug Reports", "Users & Access Roles"] as
 // in the Windows app.
 export const TEAM_ROLES = ["member", "team_admin"] as const;
 
-// A team's region and default currency. The database checks the same lists;
-// keep in step with the Windows app.
-export const REGIONS = ["Africa", "Americas", "Asia Pacific", "Europe", "Middle East"] as const;
+// A team's default currency. The database checks the same list; keep in
+// step with the Windows app.
 export const CURRENCIES = ["ZAR", "USD", "GBP", "EUR", "KES", "AED", "AUD"] as const;
 /** What a money value shows before the figure. */
 export const CURRENCY_SYMBOLS: Record<string, string> = {

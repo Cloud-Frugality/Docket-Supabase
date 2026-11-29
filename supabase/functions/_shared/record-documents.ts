@@ -7,6 +7,7 @@ import type { CallerTeams } from "./permissions.ts";
 import { isUuid } from "./validation.ts";
 import { placeFor } from "./document-access-load.ts";
 import { placeRefusal } from "./document-access.ts";
+import { ARCHIVED_CLIENT, ARCHIVED_ENGAGEMENT } from "./engagement-rules.ts";
 import type { DocumentEntityConfig } from "./document-handlers.ts";
 
 export type RecordContext = {
@@ -59,7 +60,7 @@ export function clientDocumentConfig(ctx: RecordContext): DocumentEntityConfig {
       if (!data) return { error: "Client not found.", status: 404 };
       // An archived client's files are kept and readable, not added to.
       if (intent === "write" && data.archived_at) {
-        return { error: "Restore the client before changing its files.", status: 400 };
+        return { error: ARCHIVED_CLIENT, status: 400 };
       }
       return null;
     },
@@ -131,8 +132,8 @@ export function engagementDocumentConfig(ctx: RecordContext): DocumentEntityConf
         return { error: "That engagement is not one of your teams'.", status: 403 };
       }
       if (intent === "write") {
-        if (engagement.isArchived) return { error: "Cannot modify an archived engagement.", status: 400 };
-        if (engagement.clientArchived) return { error: "Restore the client before changing its files.", status: 400 };
+        if (engagement.isArchived) return { error: ARCHIVED_ENGAGEMENT, status: 400 };
+        if (engagement.clientArchived) return { error: ARCHIVED_CLIENT, status: 400 };
       }
       return null;
     },

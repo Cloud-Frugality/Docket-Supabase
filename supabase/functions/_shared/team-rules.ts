@@ -5,7 +5,7 @@
 // team, on the membership row. Access roles decide what a person may do; teams
 // decide which team-owned records they see.
 
-import { CURRENCIES, REGIONS, TEAM_ROLES } from "./vocabularies.ts";
+import { CURRENCIES, TEAM_ROLES } from "./vocabularies.ts";
 import { isEmail, isUuid } from "./validation.ts";
 
 export type TeamRole = (typeof TEAM_ROLES)[number];
@@ -125,20 +125,14 @@ export function cleanTeamDetails(
 export interface TeamProfile {
   /** One of the organisation's business units; null for none. */
   business_unit_id: string | null;
-  region: string;
-  /** Numbers the team's documents; null for none. */
-  reference_prefix: string | null;
-  reference_pattern: string;
   /** '' means the organisation's currency (ZAR). */
   default_currency: string;
 }
 
-const PREFIX_RE = /^[A-Z0-9]{2,6}$/;
-
 /**
- * The global admin's half of a team (business unit, region, reference
- * prefix, currency), checked; the caller checks the unit exists. Only the keys in the payload come
- * back, so a partial update leaves the rest alone.
+ * The global admin's half of a team (business unit, currency), checked; the
+ * caller checks the unit exists. Only the keys in the payload come back, so a
+ * partial update leaves the rest alone.
  */
 export function normalizeTeamProfile(payload: Record<string, unknown>): { value: Partial<TeamProfile> } | { error: string } {
   const text = (key: string) => (typeof payload[key] === "string" ? (payload[key] as string).trim() : "");
@@ -147,16 +141,6 @@ export function normalizeTeamProfile(payload: Record<string, unknown>): { value:
     const unit = text("businessUnitId");
     if (unit && !isUuid(unit)) return { error: "Invalid business unit." };
     value.business_unit_id = unit || null;
-  }
-  if ("region" in payload) {
-    const region = text("region");
-    if (region && !(REGIONS as readonly string[]).includes(region)) return { error: `Region must be one of: ${REGIONS.join(", ")}.` };
-    value.region = region;
-  }
-  if ("referencePrefix" in payload) {
-    const prefix = text("referencePrefix").toUpperCase();
-    if (prefix && !PREFIX_RE.test(prefix)) return { error: "A reference prefix is 2 to 6 capital letters or digits." };
-    value.reference_prefix = prefix || null;
   }
   if ("defaultCurrency" in payload) {
     const currency = text("defaultCurrency").toUpperCase();

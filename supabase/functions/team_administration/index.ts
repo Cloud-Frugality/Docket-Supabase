@@ -460,10 +460,10 @@ Deno.serve((request) =>
 
     const { data: teams, error: teamErr } = globalAdmin
       ? await selectAllRows(() =>
-        serviceClient.from("teams").select("id, name, country_code, is_active, created_at, default_entity_id, business_unit_id, region, reference_prefix, reference_pattern, default_currency, email, legal_entities(registered_name)").order("name")
+        serviceClient.from("teams").select("id, name, country_code, is_active, created_at, default_entity_id, business_unit_id, default_currency, email, legal_entities(registered_name)").order("name")
       )
       : await selectForIds([...myRole.keys()], (chunk) =>
-        serviceClient.from("teams").select("id, name, country_code, is_active, created_at, default_entity_id, business_unit_id, region, reference_prefix, reference_pattern, default_currency, email, legal_entities(registered_name)").in("id", chunk).order("name")
+        serviceClient.from("teams").select("id, name, country_code, is_active, created_at, default_entity_id, business_unit_id, default_currency, email, legal_entities(registered_name)").in("id", chunk).order("name")
       );
     if (teamErr) return internalError(request, teamErr, "teams");
 
@@ -532,9 +532,6 @@ Deno.serve((request) =>
           ownerNames: (owners.get(String(t.id)) ?? []).sort((a, b) => a.localeCompare(b)),
           countryCode: String(t.country_code ?? ""),
           businessUnitId: t.business_unit_id ?? null,
-          region: String(t.region ?? ""),
-          referencePrefix: typeof t.reference_prefix === "string" ? t.reference_prefix : null,
-          referencePattern: String(t.reference_pattern ?? ""),
           defaultCurrency: String(t.default_currency ?? ""),
           email: String(t.email ?? ""),
           approvers: (approvers.get(String(t.id)) ?? []).sort((a, b) => a.name.localeCompare(b.name)),
@@ -612,8 +609,8 @@ Deno.serve((request) =>
         name: details.name,
         country_code: countryCode,
         is_active: payload.isActive !== false,
-        // Business unit, region, prefix and currency: only the ones the
-        // caller sent, so the active switch alone leaves them be.
+        // Business unit and currency: only the ones the caller sent, so the
+        // active switch alone leaves them be.
         ...profile.value,
         updated_at: new Date().toISOString(),
         updated_by: callerId,
@@ -621,10 +618,7 @@ Deno.serve((request) =>
       .eq("id", teamId)
       .select("id");
     if (error) {
-      if (isUniqueViolation(error)) {
-        const prefixClash = (error as { message?: string }).message?.includes("reference_prefix");
-        return jsonResponse({ error: prefixClash ? "Another team already uses that reference prefix." : "A team with that name already exists." }, request, 409);
-      }
+      if (isUniqueViolation(error)) return jsonResponse({ error: "A team with that name already exists." }, request, 409);
       return internalError(request, error, "team update");
     }
     if ((data ?? []).length === 0) return jsonResponse({ error: "Team not found." }, request, 404);

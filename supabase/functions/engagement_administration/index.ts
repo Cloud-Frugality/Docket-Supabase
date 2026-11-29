@@ -4,16 +4,21 @@ import type { ServiceClient } from "../_shared/service-client.ts";
 import { isUuid } from "../_shared/validation.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import {
+  ARCHIVED_CLIENT,
+  ARCHIVED_ENGAGEMENT,
   duplicateNameError,
   engagementArchiveError,
+  engagementArchiveRefusal,
   engagementInputError,
   normalizeEngagementStatus,
 } from "../_shared/engagement-rules.ts";
-import { engagementsFor, teamParam } from "../_shared/document-access-load.ts";
+import { engagementsFor, placeFor, placesFor, teamParam } from "../_shared/document-access-load.ts";
+import { placeRefusal } from "../_shared/document-access.ts";
+import { logAdminEvent } from "../_shared/admin-events.ts";
 import { engagementDocumentConfig, getEngagement, recordPlaceError, type RecordContext } from "../_shared/record-documents.ts";
 import { selectAllRows } from "../_shared/paging.ts";
 import { handleDeleteDocument as sharedDeleteDocument, handleDocumentUploadUrl as sharedDocumentUploadUrl, handleDocumentUrl as sharedDocumentUrl, handleListDocuments as sharedListDocuments, handlePurgeDocument as sharedPurgeDocument, handleRegisterDocument as sharedRegisterDocument, handleRestoreDocument as sharedRestoreDocument, handleUpdateDocument as sharedUpdateDocument } from "../_shared/document-handlers.ts";
-import { callerTeams, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
+import { callerLevel, callerTeams, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
 import { RATE_LIMIT_RESPONSE, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { isLiveEntityOf } from "../_shared/legal-entities.ts";
 import { isOffered } from "../_shared/list-links.ts";
@@ -45,7 +50,7 @@ async function referencesError(
     return { error: "Unable to check the engagement's client and type.", statusCode: 500 };
   }
   if (!client.data) return { error: "Client not found.", statusCode: 404 };
-  if (client.data.archived_at) return { error: "Restore the client before adding or changing its engagements.", statusCode: 400 };
+  if (client.data.archived_at) return { error: ARCHIVED_CLIENT, statusCode: 400 };
   if (!type.data) return { error: "That engagement type does not exist.", statusCode: 400 };
   if (!type.data.is_active) return { error: "That engagement type is no longer in use.", statusCode: 400 };
   if (creating && (client.data.teams as { is_active?: unknown } | null)?.is_active === false) {
@@ -297,7 +302,7 @@ async function handleUpdateEngagement(
 
   const existing = await getEngagement(serviceClient, engagementId);
   if ("error" in existing) return jsonResponse({ error: existing.error }, request, existing.statusCode);
-  if (existing.isArchived) return jsonResponse({ error: "Cannot modify an archived engagement." }, request, 400);
+  if (existing.isArchived) return jsonResponse({ error: ARCHIVED_ENGAGEMENT }, request, 400);
 
   const refused = await recordPlaceError(ctx, "engagement", engagementId, "write");
   if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
@@ -360,13 +365,131 @@ async function handleDeleteEngagement(
   const teamError = engagementArchiveError(ctx.teams, existing.teamId);
   if (teamError) return jsonResponse({ error: teamError }, request, 403);
 
-  const { error } = await ctx.serviceClient
+  const { data, error } = await ctx.serviceClient
     .from("engagements")
-    .update({ archived_at: new Date().toISOString(), updated_by: ctx.callerId })
-    .eq("id", engagementId);
+    .update({ archived_at: new Date().toISOString(), archived_by: ctx.callerId, updated_by: ctx.callerId })
+    .eq("id", engagementId)
+    .select("name");
   if (error) return internalError(request, error);
+  await logAdminEvent(ctx.serviceClient, {
+    actor: ctx.callerId,
+    action: "engagement_archived",
+    targetKind: "engagement",
+    targetId: engagementId,
+    teamId: existing.teamId,
+    detail: { name: data?.[0]?.name ?? null },
+  });
 
   return jsonResponse({ message: "Engagement deleted." }, request);
+}
+
+/**
+ * POST { engagementId, archived }: archive an engagement, or bring it back.
+ * An archived one leaves every list; its files, their holds and retention
+ * stay as they are. For whoever may change it, and its team's admins.
+ */
+async function handleSetEngagementArchived(
+  ctx: RecordContext,
+  request: Request,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  const engagementId = typeof payload.engagementId === "string" ? payload.engagementId.trim() : "";
+  if (!isUuid(engagementId)) return jsonResponse({ error: "Invalid engagementId." }, request, 400);
+  if (typeof payload.archived !== "boolean") return jsonResponse({ error: "archived must be true or false." }, request, 400);
+  const archive = payload.archived;
+
+  let place;
+  try {
+    place = await placeFor(ctx.serviceClient, ctx.callerId, "engagement", engagementId);
+  } catch (error) {
+    return internalError(request, error, "read engagement");
+  }
+  const unseen = placeRefusal(place, "read", "engagement");
+  if (unseen || !place) return jsonResponse({ error: unseen?.error ?? "Engagement not found." }, request, unseen?.status ?? 404);
+  const existing = await getEngagement(ctx.serviceClient, engagementId);
+  if ("error" in existing) return jsonResponse({ error: existing.error }, request, existing.statusCode);
+  const refusal = engagementArchiveRefusal(ctx.teams, {
+    teamId: existing.teamId,
+    canEdit: place.canEdit,
+    archived: existing.isArchived,
+    clientArchived: existing.clientArchived,
+  }, archive);
+  if (refusal) return jsonResponse({ error: refusal.error }, request, refusal.status);
+
+  const { data, error } = await ctx.serviceClient
+    .from("engagements")
+    .update(archive
+      ? { archived_at: new Date().toISOString(), archived_by: ctx.callerId, updated_by: ctx.callerId }
+      : { archived_at: null, archived_by: null, updated_by: ctx.callerId })
+    .eq("id", engagementId)
+    .select("name");
+  if (error) return internalError(request, error);
+  await logAdminEvent(ctx.serviceClient, {
+    actor: ctx.callerId,
+    action: archive ? "engagement_archived" : "engagement_restored",
+    targetKind: "engagement",
+    targetId: engagementId,
+    teamId: existing.teamId,
+    detail: { name: data?.[0]?.name ?? null },
+  });
+  return jsonResponse({ message: archive ? "Engagement archived." : "Engagement restored." }, request);
+}
+
+/**
+ * GET ?action=archived: the archived engagements the caller sees (at Own, a
+ * team of theirs), newest first, with whether they may bring each back.
+ * `clientId` narrows it to one client and `teamId` to one team. An
+ * engagement under an archived client is not itself archived, so it is not here.
+ */
+async function handleArchivedEngagements(ctx: RecordContext, request: Request, url: URL): Promise<Response> {
+  const { serviceClient, callerId } = ctx;
+  const clientId = url.searchParams.get("clientId") ?? "";
+  if (clientId && !isUuid(clientId)) return jsonResponse({ error: "Invalid clientId." }, request, 400);
+  const teamId = teamParam(url.searchParams);
+  if (teamId === false) return jsonResponse({ error: "Invalid teamId." }, request, 400);
+  if (ctx.ownOnly && ctx.teams.teamIds.length === 0) return jsonResponse({ engagements: [] }, request);
+
+  const [engagements, editable, writeLevel] = await Promise.all([
+    selectAllRows(() => {
+      let query = engagementsFor(serviceClient, callerId, "id, client_id, name, team_id, archived_at, archived_by, teams(name), clients(name, archived_at)")
+        .not("archived_at", "is", null);
+      if (clientId) query = query.eq("client_id", clientId);
+      if (ctx.ownOnly) query = query.in("team_id", [...ctx.teams.teamIds]);
+      if (teamId) query = query.eq("team_id", teamId);
+      return query.order("archived_at", { ascending: false }).order("id");
+    }),
+    selectAllRows(() => placesFor(serviceClient, callerId).eq("kind", "engagement").eq("can_edit", true).order("id")),
+    callerLevel(serviceClient, callerId, "Engagements", "write"),
+  ]);
+  if (engagements.error ?? editable.error) return internalError(request, engagements.error ?? editable.error, "archived engagements");
+  const canEdit = new Set(editable.data.map((p) => String(p.id)));
+  const names = await buildDisplayNameMap(serviceClient, engagements.data.map((e) => e.archived_by).filter((id): id is string => typeof id === "string"));
+  return jsonResponse({
+    engagements: engagements.data.map((e) => {
+      const client = e.clients as { name?: unknown; archived_at?: unknown } | null;
+      const clientArchived = !!client?.archived_at;
+      const teamId = String(e.team_id ?? "");
+      return {
+        id: String(e.id),
+        clientId: String(e.client_id ?? ""),
+        clientName: String(client?.name ?? ""),
+        clientArchived,
+        engagementName: String(e.name ?? ""),
+        teamId,
+        teamName: String((e.teams as { name?: unknown } | null)?.name ?? ""),
+        archivedAtUtc: e.archived_at,
+        // Null for one archived before this was kept.
+        archivedByDisplayName: typeof e.archived_by === "string" ? (names.get(e.archived_by) ?? "Unknown") : null,
+        // Bringing it back is set_archived.
+        canRestore: writeLevel > 0 && engagementArchiveRefusal(ctx.teams, {
+          teamId,
+          canEdit: canEdit.has(String(e.id)),
+          archived: true,
+          clientArchived,
+        }, false) === null,
+      };
+    }),
+  }, request);
 }
 
 
@@ -377,6 +500,7 @@ const MUTATIONS: Record<string, { permission: AccessAction; run: MutationRun }> 
   create: { permission: "write", run: handleCreateEngagement },
   update: { permission: "write", run: handleUpdateEngagement },
   delete: { permission: "delete", run: handleDeleteEngagement },
+  set_archived: { permission: "write", run: handleSetEngagementArchived },
   // Two-step signed-URL upload.
   document_upload_url: {
     permission: "write",
@@ -451,6 +575,7 @@ Deno.serve((request) =>
       }
       return sharedDocumentUrl(ctx, engagementDocumentConfig(ctx), request, url.searchParams.get("documentId") ?? "");
     }
+    if (action === "archived") return handleArchivedEngagements(ctx, request, url);
     // Anything else falls through to the default listing by clientId.
     return handleListEngagements(ctx, request, url);
   }

@@ -35,6 +35,28 @@ export async function folderPaths(serviceClient: ServiceClient, callerId: string
   return new Map(((data ?? []) as Row[]).map((f) => [String(f.id), Array.isArray(f.path) ? f.path.map(String) : []]));
 }
 
+/** What the list marks on one file: a share reaching it (for those who may see shares), and its check-out row. */
+export interface FileMarks {
+  shared: boolean;
+  checkout: { by: string; byName: string; at: string } | null;
+}
+
+/**
+ * The marks for a page of files, by family, in one call (document_marks_for).
+ * Whether a check-out has lapsed is left to the caller. Throws on a read error.
+ */
+export async function documentMarks(serviceClient: ServiceClient, callerId: string, familyIds: readonly string[]): Promise<Map<string, FileMarks>> {
+  if (familyIds.length === 0) return new Map();
+  const { data, error } = await serviceClient.rpc("document_marks_for", { p_user: callerId, p_families: familyIds });
+  if (error) throw error;
+  return new Map(((data ?? []) as Row[]).map((m) => [String(m.family_id), {
+    shared: m.shared === true,
+    checkout: typeof m.checked_out_by === "string"
+      ? { by: m.checked_out_by, byName: String(m.checked_out_by_name ?? ""), at: String(m.checked_out_at) }
+      : null,
+  }]));
+}
+
 /** The clients the caller sees, as rows of the clients table. */
 export function clientsFor(serviceClient: ServiceClient, callerId: string, columns: string): Query {
   return serviceClient.rpc("clients_for", { p_user: callerId }).select(columns);

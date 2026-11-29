@@ -38,12 +38,12 @@ begin
   insert into public.business_units (organisation_id, name, sort_order) values (v_org, 'Consulting', 1) returning id into u_consulting;
   insert into public.business_units (organisation_id, name, sort_order) values (v_org, 'Marketing', 2) returning id into u_marketing;
   insert into public.business_units (organisation_id, name, sort_order) values (v_org, 'People', 3) returning id into u_people;
-  insert into public.teams (organisation_id, name, country_code, business_unit_id, region, reference_prefix, created_by)
-    values (v_org, 'CX & Design', 'ZA', u_consulting, 'Africa', 'CXD', v_admin) returning id into t_cx;
-  insert into public.teams (organisation_id, name, country_code, business_unit_id, region, reference_prefix, default_currency, created_by)
-    values (v_org, 'Marketing', 'GB', u_marketing, 'Europe', 'MKT', 'GBP', v_admin) returning id into t_marketing;
-  insert into public.teams (organisation_id, name, country_code, business_unit_id, region, reference_prefix, created_by)
-    values (v_org, 'HR', 'ZA', u_people, 'Africa', 'HR', v_admin) returning id into t_hr;
+  insert into public.teams (organisation_id, name, country_code, business_unit_id, created_by)
+    values (v_org, 'CX & Design', 'ZA', u_consulting, v_admin) returning id into t_cx;
+  insert into public.teams (organisation_id, name, country_code, business_unit_id, default_currency, created_by)
+    values (v_org, 'Marketing', 'GB', u_marketing, 'GBP', v_admin) returning id into t_marketing;
+  insert into public.teams (organisation_id, name, country_code, business_unit_id, created_by)
+    values (v_org, 'HR', 'ZA', u_people, v_admin) returning id into t_hr;
   insert into public.team_members (team_id, user_id, role, created_by) values
     (t_cx, v_admin, 'team_admin', v_admin), (t_cx, p_thandi, 'team_admin', v_admin),
     (t_cx, p_liam, 'member', v_admin), (t_cx, p_emma, 'member', v_admin),

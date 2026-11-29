@@ -36,6 +36,11 @@ export const ADMIN_EVENTS = [
   "setting_saved",
   "setting_deleted",
   "client_deleted",
+  // A client or engagement archived, or brought back.
+  "client_archived",
+  "client_restored",
+  "engagement_archived",
+  "engagement_restored",
   // A hold on a whole client or engagement.
   "place_hold_set",
   "place_hold_lifted",

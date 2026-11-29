@@ -5,14 +5,15 @@ import type { ServiceClient } from "../_shared/service-client.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { isCountryCode, isDisplayName, isUuid, MAX_NAME, overMaxLength } from "../_shared/validation.ts";
 import { INDUSTRIES, inVocabulary, vocabularyError } from "../_shared/vocabularies.ts";
-import { callerTeams, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
+import { callerLevel, callerTeams, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
 import {
+  ARCHIVED_CLIENT,
   clientCreateError,
   clientDeleteError,
   clientDetailsError,
   duplicateNameError,
 } from "../_shared/engagement-rules.ts";
-import { clientsFor, engagementsFor, teamParam } from "../_shared/document-access-load.ts";
+import { clientsFor, engagementsFor, placesFor, teamParam } from "../_shared/document-access-load.ts";
 import { clientDocumentConfig, clientRefusal, type RecordContext } from "../_shared/record-documents.ts";
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { listEntities, saveEntity } from "../_shared/legal-entities.ts";
@@ -238,16 +239,59 @@ async function handleSetClientArchived(
   if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
   const archived = payload.archived === true;
 
+  // Its files, their holds and retention are left as they are.
   const { data, error } = await ctx.serviceClient
     .from("clients")
     .update(archived
       ? { archived_at: new Date().toISOString(), archived_by: ctx.callerId }
       : { archived_at: null, archived_by: null })
     .eq("id", clientId)
-    .select("id");
+    .select("id, name, team_id");
   if (error) return internalError(request, error);
   if ((data ?? []).length === 0) return jsonResponse({ error: "Client not found." }, request, 404);
+  await logAdminEvent(ctx.serviceClient, {
+    actor: ctx.callerId,
+    action: archived ? "client_archived" : "client_restored",
+    targetKind: "client",
+    targetId: clientId,
+    teamId: typeof data[0].team_id === "string" ? data[0].team_id : null,
+    detail: { name: data[0].name },
+  });
   return jsonResponse({ message: archived ? "Client archived." : "Client restored." }, request);
+}
+
+/**
+ * GET ?action=archived: the archived clients the caller sees (at Own, ones
+ * they created), newest first, with whether they may bring each back.
+ * `teamId` narrows it to one team.
+ */
+async function handleArchivedClients(ctx: RecordContext, request: Request, teamId: string | null): Promise<Response> {
+  const { serviceClient, callerId } = ctx;
+  const [clients, editable, writeLevel] = await Promise.all([
+    selectAllRows(() => {
+      let query = clientsFor(serviceClient, callerId, "id, name, team_id, archived_at, archived_by, created_by, teams(name)").not("archived_at", "is", null);
+      if (ctx.ownOnly) query = query.eq("created_by", callerId);
+      if (teamId) query = query.eq("team_id", teamId);
+      return query.order("archived_at", { ascending: false }).order("id");
+    }),
+    selectAllRows(() => placesFor(serviceClient, callerId).eq("kind", "client").eq("can_edit", true).order("id")),
+    callerLevel(serviceClient, callerId, "Clients", "write"),
+  ]);
+  if (clients.error ?? editable.error) return internalError(request, clients.error ?? editable.error, "archived clients");
+  const canEdit = new Set(editable.data.map((p) => String(p.id)));
+  const names = await buildDisplayNameMap(serviceClient, clients.data.map((c) => c.archived_by).filter((id): id is string => typeof id === "string"));
+  return jsonResponse({
+    clients: clients.data.map((c) => ({
+      id: String(c.id),
+      clientName: String(c.name ?? ""),
+      teamId: String(c.team_id ?? ""),
+      teamName: String((c.teams as { name?: unknown } | null)?.name ?? ""),
+      archivedAtUtc: c.archived_at,
+      archivedByDisplayName: typeof c.archived_by === "string" ? (names.get(c.archived_by) ?? "Unknown") : null,
+      // Bringing it back is set_archived, for whoever may change it.
+      canRestore: writeLevel > 0 && canEdit.has(String(c.id)) && (!ctx.ownOnly || c.created_by === callerId),
+    })),
+  }, request);
 }
 
 async function handleUpdateClient(
@@ -269,7 +313,7 @@ async function handleUpdateClient(
     .from("clients").select("archived_at").eq("id", clientId).maybeSingle();
   if (readError) return internalError(request, readError);
   if (!existing) return jsonResponse({ error: "Client not found." }, request, 404);
-  if (existing.archived_at) return jsonResponse({ error: "Restore the client before changing it." }, request, 400);
+  if (existing.archived_at) return jsonResponse({ error: ARCHIVED_CLIENT }, request, 400);
 
   const { error } = await ctx.serviceClient.from("clients").update({
     name: clientName,
@@ -384,7 +428,7 @@ async function handleSaveEntity(
   const { data: client, error } = await ctx.serviceClient.from("clients").select("archived_at").eq("id", clientId).maybeSingle();
   if (error) return internalError(request, error);
   if (!client) return jsonResponse({ error: "Client not found." }, request, 404);
-  if (client.archived_at) return jsonResponse({ error: "Restore the client before changing it." }, request, 400);
+  if (client.archived_at) return jsonResponse({ error: ARCHIVED_CLIENT }, request, 400);
   const result = await saveEntity(ctx.serviceClient, clientId, payload, ctx.callerId);
   return jsonResponse(result.body, request, result.status);
 }
@@ -475,6 +519,7 @@ Deno.serve((request) =>
     }
     const teamId = teamParam(url.searchParams);
     if (teamId === false) return jsonResponse({ error: "Invalid teamId." }, request, 400);
+    if (action === "archived") return handleArchivedClients(ctx, request, teamId);
     return handleGetSnapshot(ctx, request, teamId);
   }
 

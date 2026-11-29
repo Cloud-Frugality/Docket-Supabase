@@ -2,7 +2,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.111.0";
 import { getEnvVars } from "../_shared/env.ts";
 import { appToday } from "../_shared/app-date.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
-import { sweepBin, sweepOrphans } from "../_shared/bin-sweep.ts";
+import { sweepBin, sweepCheckouts, sweepOrphans } from "../_shared/bin-sweep.ts";
 import { cronAuthorized } from "../_shared/cron-auth.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 
@@ -17,7 +17,7 @@ const json = (body: unknown, status = 200) =>
 
 /**
  * The nightly clean-up, called by the database's scheduler and by nobody
- * else: the recycle bin, then uploads that were never filed. There is no signed-in caller, so it is let in by a shared
+ * else: the recycle bin, then uploads that were never filed, then lapsed check-outs. There is no signed-in caller, so it is let in by a shared
  * secret (CRON_SECRET) instead of a user's token, and deployed without the
  * gateway's JWT check for the same reason. It takes no input.
  */
@@ -48,5 +48,7 @@ Deno.serve(async (request) => {
     unfiled += count;
   }
   console.log("unfiled upload sweep removed", unfiled);
-  return json({ deleted, unfiled });
+  const checkouts = await sweepCheckouts(serviceClient, new Date());
+  console.log("lapsed check-outs cleared", checkouts);
+  return json({ deleted, unfiled, checkouts });
 });

@@ -166,6 +166,32 @@ export function engagementArchiveError(caller: CallerTeams, teamId: string): str
     : "Only a team admin of the owning team can delete this engagement.";
 }
 
+// What an archived client or engagement says when something would change it.
+// Archived ones are listed under Archived in the tree's menu, where they are restored.
+export const ARCHIVED_CLIENT = "This client is archived. Restore it from Archived in the tree's menu first.";
+export const ARCHIVED_ENGAGEMENT = "This engagement is archived. Restore it from Archived in the tree's menu first.";
+
+/**
+ * Why the caller can't archive or restore an engagement, or null: whoever may
+ * change it (Can edit on it), and its team's admins and global admins. An
+ * engagement comes back only while its client is not archived.
+ */
+export function engagementArchiveRefusal(
+  caller: CallerTeams,
+  engagement: { teamId: string; canEdit: boolean; archived: boolean; clientArchived: boolean },
+  archive: boolean,
+): { status: number; error: string } | null {
+  if (!engagement.canEdit && !caller.globalAdmin && !caller.adminTeamIds.includes(engagement.teamId)) {
+    return { status: 403, error: "Only someone who can edit this engagement, or an admin of its team, can archive or restore it." };
+  }
+  if (archive && engagement.archived) return { status: 400, error: "This engagement is already archived." };
+  if (!archive && !engagement.archived) return { status: 400, error: "This engagement is not archived." };
+  if (!archive && engagement.clientArchived) {
+    return { status: 400, error: "Its client is archived. Restore the client from Archived in the tree's menu first." };
+  }
+  return null;
+}
+
 /** The plain message for a name already used under the same parent, or null
  *  when the error is something else. */
 export function duplicateNameError(error: unknown): string | null {

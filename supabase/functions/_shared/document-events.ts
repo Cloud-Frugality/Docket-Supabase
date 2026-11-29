@@ -20,6 +20,9 @@ export const DOCUMENT_EVENTS = [
   "deleted",
   "retention_extended",
   "disposed",
+  // Someone said they are editing it, and when they (or an admin) said they had finished.
+  "checked_out",
+  "checked_in",
 ] as const;
 export type DocumentEvent = (typeof DOCUMENT_EVENTS)[number];
 

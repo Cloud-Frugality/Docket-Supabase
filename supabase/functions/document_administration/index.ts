@@ -8,7 +8,8 @@ import { isPastTheEnd, selectAllRows } from "../_shared/paging.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { appToday } from "../_shared/app-date.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
-import { fileNameTaken, handleDeleteDocument, handlePurgeDocument, handleRestoreDocument, updateDocumentMetadata } from "../_shared/document-handlers.ts";
+import { fileNameTaken, handleDeleteDocument, handlePurgeDocument, handleRestoreDocument, readCheckout, updateDocumentMetadata } from "../_shared/document-handlers.ts";
+import { checkInRefusal, checkoutCutoff, checkoutMarks, checkOutRefusal, liveCheckout, parseCheckoutNote } from "../_shared/document-checkout.ts";
 import { clientDocumentConfig, engagementDocumentConfig, type RecordContext } from "../_shared/record-documents.ts";
 import { documentStoragePath } from "../_shared/documents.ts";
 import {
@@ -60,6 +61,7 @@ import {
   applyOwnScope,
   applyShared,
   clientsFor,
+  documentMarks,
   engagementsFor,
   fileCanEdit,
   folderPaths,
@@ -338,6 +340,10 @@ async function handleList(reader: Reader, request: Request, params: URLSearchPar
   const limit = Math.min(MAX_PAGE, Math.max(1, Number.parseInt(params.get("limit") ?? "24", 10) || 24));
   const filters = parseListFilters(params);
   if ("error" in filters) return jsonResponse({ error: filters.error }, request, 400);
+  // What is due for disposal is for those who decide it.
+  if (filters.due && (await callerLevel(serviceClient, reader.callerId, ENTITY, "delete")) < LEVEL_ALL) {
+    return jsonResponse({ error: "Only someone who can manage documents can review what is due for disposal." }, request, 403);
+  }
   const sort = parseSort(params, removed);
   if (sort && "error" in sort) return jsonResponse({ error: sort.error }, request, 400);
   // Nothing is shared with the caller, so there is nothing to ask for.
@@ -384,11 +390,24 @@ async function handleList(reader: Reader, request: Request, params: URLSearchPar
       return internalError(request, pathError, "folder paths");
     }
   }
+  // Whether each file is shared and who has it checked out, for the whole page in one call.
+  let marks;
+  try {
+    marks = await documentMarks(serviceClient, reader.callerId, [...new Set(rows.map((r) => String(r.family_id)))]);
+  } catch (marksError) {
+    return internalError(request, marksError, "document marks");
+  }
+  const now = new Date();
   return jsonResponse({
-    documents: rows.map((row) => ({
-      ...toDocument(row, names),
-      ...(paths ? { folderPath: paths.get(String(row.folder_id)) ?? [] } : {}),
-    })),
+    documents: rows.map((row) => {
+      const mark = marks.get(String(row.family_id));
+      return {
+        ...toDocument(row, names),
+        ...(paths ? { folderPath: paths.get(String(row.folder_id)) ?? [] } : {}),
+        shared: mark?.shared === true,
+        ...checkoutMarks(reader.callerId, liveCheckout(mark?.checkout ?? null, now)),
+      };
+    }),
     total: count ?? 0,
   }, request);
 }
@@ -404,6 +423,9 @@ async function handleColumnValues(reader: Reader, request: Request, params: URLS
   if (!isValueColumn(column)) return jsonResponse({ error: "Invalid column." }, request, 400);
   const filters = parseListFilters(params);
   if ("error" in filters) return jsonResponse({ error: filters.error }, request, 400);
+  if (filters.due && (await callerLevel(serviceClient, reader.callerId, ENTITY, "delete")) < LEVEL_ALL) {
+    return jsonResponse({ error: "Only someone who can manage documents can review what is due for disposal." }, request, 403);
+  }
   if (filters.shared && reachParts(reader.reach).length === 0) return jsonResponse({ values: [], more: false }, request);
 
   const { timeZone } = await loadOrgLocale(serviceClient);
@@ -671,6 +693,46 @@ async function handleDashboard(reader: Reader, request: Request) {
     recent: recentRows.map((row) => toDocument(row, names)),
     byState: Object.fromEntries(APPROVAL_STATES.map((state, i) => [state, counts[i].count ?? 0])),
     onHold: counts[APPROVAL_STATES.length].count ?? 0,
+  }, request);
+}
+
+/**
+ * GET ?action=waiting_count: how many files wait on the caller's decision and
+ * the newest five, for a notification the app checks every few minutes. The
+ * same routing as Home's "waiting on you", without its other counts.
+ */
+async function handleWaitingCount(reader: Reader, request: Request, caller: CallerTeams) {
+  const { serviceClient, callerId } = reader;
+  const waiting = await selectAllRows(() =>
+    inTeam(
+      registerFor(serviceClient, callerId, "id, record, record_id, record_name, client_id, client_name, team_id, file_name, document_type, uploaded_by, submitted_by, submitted_at")
+        .eq("is_latest", true).eq("approval_state", "pending"),
+      reader.teamId,
+    ).order("id")
+  );
+  if (waiting.error) return internalError(request, waiting.error, "waiting count");
+  let standing;
+  try {
+    standing = await standings(serviceClient, callerId, caller, waiting.data);
+  } catch (routingError) {
+    return internalError(request, routingError, "waiting count routing");
+  }
+  const mine = waiting.data
+    .filter((row) => waitsOn(standing.get(String(row.id))))
+    .sort((a, b) => String(b.submitted_at ?? "").localeCompare(String(a.submitted_at ?? "")));
+  const newest = mine.slice(0, 5);
+  const names = await buildDisplayNameMap(serviceClient, new Set(newest.map((r) => r.submitted_by).filter((id): id is string => typeof id === "string")));
+  return jsonResponse({
+    count: mine.length,
+    newest: newest.map((row) => ({
+      documentId: row.id,
+      record: row.record,
+      fileName: row.file_name,
+      clientName: row.client_name,
+      recordName: row.record_name,
+      submittedAt: row.submitted_at ?? null,
+      submittedByName: typeof row.submitted_by === "string" ? (names.get(row.submitted_by) ?? "Unknown") : null,
+    })),
   }, request);
 }
 
@@ -1208,6 +1270,86 @@ async function handleSetHold(ctx: MutationContext): Promise<Response> {
   if (error) return internalError(request, error, "hold document");
   await logDocumentEvent(serviceClient, file.row, payload.onHold ? "hold_set" : "hold_lifted", callerId);
   return jsonResponse({ message: payload.onHold ? "On hold." : "Hold lifted." }, request);
+}
+
+/**
+ * POST { record, documentId, note? }: say you are editing a file, so nobody
+ * else adds a version until you check it in or eight hours pass. For whoever
+ * can edit the file.
+ */
+async function handleCheckOut(ctx: MutationContext): Promise<Response> {
+  const { serviceClient, callerId, request, payload } = ctx;
+  const note = parseCheckoutNote(payload.note);
+  if ("error" in note) return jsonResponse({ error: note.error }, request, 400);
+  const file = await namedFile(ctx);
+  if (file instanceof Response) return file;
+  if (file.row.archived_at) return jsonResponse({ error: "This file has been removed." }, request, 400);
+  const viewOnly = await viewOnlyRefusal(ctx, file.row);
+  if (viewOnly) return viewOnly;
+  const familyId = String(file.row.family_id);
+  try {
+    const [current, { timeZone, dateFormat }, names] = await Promise.all([
+      readCheckout(serviceClient, familyId),
+      loadOrgLocale(serviceClient),
+      buildDisplayNameMap(serviceClient, new Set([callerId])),
+    ]);
+    const busy = checkOutRefusal(callerId, liveCheckout(current, new Date()), timeZone, dateFormat);
+    if (busy) return jsonResponse({ error: busy }, request, 409);
+    const at = new Date().toISOString();
+    const byName = names.get(callerId) ?? "Unknown";
+    const row = { family_id: familyId, record: file.row.record, by: callerId, by_name: byName, at, note: note.value };
+    // Taken only if it is still free (or the caller's, or lapsed), so two at once can't both have it.
+    const taken = current
+      ? await serviceClient.from("document_checkouts").update(row).eq("family_id", familyId)
+        .or(`by.eq.${callerId},at.lt."${checkoutCutoff(new Date())}"`).select("family_id")
+      : await serviceClient.from("document_checkouts").insert(row).select("family_id");
+    if (taken.error && (taken.error as { code?: string }).code !== "23505") throw taken.error;
+    if (taken.error || (taken.data ?? []).length === 0) {
+      return jsonResponse({ error: "Someone else checked this file out just now. Try again." }, request, 409);
+    }
+    await logDocumentEvent(serviceClient, file.row, "checked_out", callerId, note.value);
+    return jsonResponse({ message: "Checked out.", checkedOutBy: byName, checkedOutAt: at }, request);
+  } catch (error) {
+    return internalError(request, error, "check out");
+  }
+}
+
+/**
+ * POST { record, documentId }: say you have finished editing a file. The
+ * person who has it out may, and so may its team admins and global admins,
+ * to clear one left behind.
+ */
+async function handleCheckIn(ctx: MutationContext): Promise<Response> {
+  const { serviceClient, callerId, request, caller } = ctx;
+  const file = await namedFile(ctx);
+  if (file instanceof Response) return file;
+  const viewOnly = await viewOnlyRefusal(ctx, file.row);
+  if (viewOnly) return viewOnly;
+  const familyId = String(file.row.family_id);
+  try {
+    const current = await readCheckout(serviceClient, familyId);
+    const live = liveCheckout(current, new Date());
+    if (!live) {
+      // A lapsed one is cleared on the way.
+      if (current) await serviceClient.from("document_checkouts").delete().eq("family_id", familyId);
+      return jsonResponse({ message: "This file is not checked out." }, request);
+    }
+    const { timeZone, dateFormat } = await loadOrgLocale(serviceClient);
+    const refusal = checkInRefusal(
+      { callerId, globalAdmin: caller.globalAdmin, teamAdmin: caller.adminTeamIds.includes(String(file.row.team_id)) },
+      live,
+      timeZone,
+      dateFormat,
+    );
+    if (refusal) return jsonResponse({ error: refusal }, request, 403);
+    const { error } = await serviceClient.from("document_checkouts").delete().eq("family_id", familyId);
+    if (error) throw error;
+    // An admin clearing someone else's says so in the history.
+    await logDocumentEvent(serviceClient, file.row, "checked_in", callerId, live.by === callerId ? null : `Cleared for ${live.byName}`);
+    return jsonResponse({ message: "Checked in." }, request);
+  } catch (error) {
+    return internalError(request, error, "check in");
+  }
 }
 
 /**
@@ -1958,6 +2100,8 @@ const MUTATIONS: Record<string, (ctx: MutationContext) => Promise<Response>> = {
   submit: handleSubmit,
   decide: handleDecide,
   set_hold: handleSetHold,
+  check_out: handleCheckOut,
+  check_in: handleCheckIn,
   set_place_hold: handleSetPlaceHold,
   dispose: handleDispose,
   extend_retention: handleExtendRetention,
@@ -1994,7 +2138,7 @@ Deno.serve((request) =>
       };
       const action = params.get("action") ?? "list";
       // The costly reads take a token from the caller's read buckets.
-      const heavy = action === "facets" || action === "dashboard" || action === "all_folders" ||
+      const heavy = action === "facets" || action === "dashboard" || action === "all_folders" || action === "waiting_count" ||
         (action === "list" && (params.get("search") ?? "").trim() !== "");
       const within = action === "document_url"
         ? await takeDownloadToken(serviceClient, callerId)
@@ -2019,6 +2163,7 @@ Deno.serve((request) =>
       if (action === "all_folders") return handleAllFolders(reader, request);
       if (action === "versions") return handleVersions(reader, request, params);
       if (action === "dashboard") return handleDashboard(reader, request);
+      if (action === "waiting_count") return handleWaitingCount(reader, request, caller);
       if (action === "approval") return handleApproval(reader, request, params, perm.level);
       if (action === "document_url") return handleUrl(reader, request, params, perm.level);
       if (action === "history") return handleHistory(reader, request, params);

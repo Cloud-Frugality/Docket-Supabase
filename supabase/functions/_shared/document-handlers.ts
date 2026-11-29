@@ -24,6 +24,7 @@ import { applyOwnScope, fileCanEdit, fileSeen, loadReach, placeFor, placeHold, r
 import { VIEW_ONLY, type Reach } from "./document-access.ts";
 import { selectAllRows } from "./paging.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
+import { checkOutRefusal, liveCheckout, type Checkout } from "./document-checkout.ts";
 
 export interface DocumentAccessDenial {
   error: string;
@@ -89,6 +90,13 @@ export async function fileNameTaken(
     name,
     familyId,
   );
+}
+
+/** A file's check-out row, lapsed or not, or null when nobody has it out. Throws on a read error. */
+export async function readCheckout(serviceClient: ServiceClient, familyId: string): Promise<Checkout | null> {
+  const { data, error } = await serviceClient.from("document_checkouts").select("by, by_name, at").eq("family_id", familyId).maybeSingle();
+  if (error) throw error;
+  return data ? { by: String(data.by), byName: String(data.by_name), at: String(data.at) } : null;
 }
 
 /** Today in the organisation's zone, which is what a retention date is read against. */
@@ -455,6 +463,8 @@ export async function handleRegisterDocument(
   // family's highest version (removed versions included, so a number is never
   // reused). It must be a file on this record.
   let family: { familyId: string; version: number } | null = null;
+  // The caller has this file checked out, so their new version checks it back in.
+  let heldOut = false;
   if (versionOf) {
     const { doc: source, error: sourceError } = await readDocument(ctx, cfg, versionOf);
     if (sourceError) return internalError(request, sourceError, `read ${cfg.entityLabel} document`);
@@ -463,6 +473,20 @@ export async function handleRegisterDocument(
     }
     const viewOnly = await fileEditRefusal(ctx, cfg, source);
     if (viewOnly) return jsonResponse({ error: viewOnly.error }, request, viewOnly.status);
+    // Someone else has said they are editing it, so a version now would go over their work.
+    if (cfg.record !== "feature_request") {
+      try {
+        const live = liveCheckout(await readCheckout(serviceClient, source.family_id), new Date());
+        if (live) {
+          const { timeZone, dateFormat } = await loadOrgLocale(serviceClient);
+          const busy = checkOutRefusal(callerId, live, timeZone, dateFormat);
+          if (busy) return jsonResponse({ error: busy }, request, 409);
+          heldOut = true;
+        }
+      } catch (checkoutError) {
+        return internalError(request, checkoutError, "read check-out");
+      }
+    }
     // A new version sits where its family does (the database holds to that too).
     folderId = typeof source.folder_id === "string" ? source.folder_id : null;
     const { data: top, error: topError } = await serviceClient
@@ -559,6 +583,12 @@ export async function handleRegisterDocument(
     callerId,
     family ? `Version ${family.version}` : null,
   );
+  if (family && heldOut) {
+    const { error: checkInError } = await serviceClient.from("document_checkouts").delete().eq("family_id", family.familyId);
+    // The version is filed either way; a check-out left behind lapses on its own.
+    if (checkInError) console.error("check in after a new version:", checkInError.message);
+    else await logDocumentEvent(serviceClient, { record: cfg.record, id: inserted.id, family_id: inserted.family_id, file_name: fileName }, "checked_in", callerId, "With a new version");
+  }
 
   return jsonResponse({ message: "Document attached.", id: inserted.id }, request);
 }
