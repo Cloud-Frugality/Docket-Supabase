@@ -44,6 +44,8 @@ export const ADMIN_EVENTS = [
   // A hold on a whole client or engagement.
   "place_hold_set",
   "place_hold_lifted",
+  // The extra fields on a form, the organisation's or one team's.
+  "form_fields_saved",
 ] as const;
 export type AdminEvent = (typeof ADMIN_EVENTS)[number];
 

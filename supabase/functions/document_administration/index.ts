@@ -7,7 +7,7 @@ import { isUuid } from "../_shared/validation.ts";
 import { isPastTheEnd, selectAllRows } from "../_shared/paging.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { appToday } from "../_shared/app-date.ts";
-import { loadOrgLocale } from "../_shared/organisation-locale.ts";
+import { loadOrgLocale, switchedOffError } from "../_shared/organisation-locale.ts";
 import { clashOf, fileNameTaken, handleDeleteDocument, handlePurgeDocument, handleRestoreDocument, readCheckout, updateDocumentMetadata } from "../_shared/document-handlers.ts";
 import { checkInRefusal, checkoutCutoff, checkoutMarks, checkOutRefusal, liveCheckout, parseCheckoutNote } from "../_shared/document-checkout.ts";
 import { clientDocumentConfig, engagementDocumentConfig, type RecordContext } from "../_shared/record-documents.ts";
@@ -74,6 +74,7 @@ import { logDocumentEvent } from "../_shared/document-events-log.ts";
 import { logAdminEvent } from "../_shared/admin-events.ts";
 import { addTemplateFolders } from "../_shared/folder-template-apply.ts";
 import { allowedDocumentTypes } from "../_shared/document-categories.ts";
+import { checkFormAnswers } from "../_shared/form-field-sets.ts";
 import { leaveRefusal, mayFileOnClient, mayFileOnEngagement, moveTargets, moveTeamRefusal, type Mover } from "../_shared/document-move.ts";
 
 /**
@@ -289,7 +290,9 @@ async function handleList(reader: Reader, request: Request, params: URLSearchPar
     return jsonResponse({ documents: [], total: 0, totalCapped: false, nextCursor: null }, request);
   }
 
-  const { timeZone } = await loadOrgLocale(serviceClient);
+  const { timeZone, foldersEnabled } = await loadOrgLocale(serviceClient);
+  // With folders switched off every file sits on its record.
+  if (!foldersEnabled) Object.assign(filters, { folderId: null, under: false, direct: false });
   // The usual order is newest first (the bin's newest removed); the id settles ties.
   const { data: page, error } = await serviceClient.rpc("list_documents", {
     p_user: reader.callerId,
@@ -359,7 +362,8 @@ async function handleColumnValues(reader: Reader, request: Request, params: URLS
   }
   if (filters.shared && reader.reach.length === 0) return jsonResponse({ values: [], more: false }, request);
 
-  const { timeZone } = await loadOrgLocale(serviceClient);
+  const { timeZone, foldersEnabled } = await loadOrgLocale(serviceClient);
+  if (!foldersEnabled) Object.assign(filters, { folderId: null, under: false, direct: false });
   const { data, error } = await serviceClient.rpc("document_column_values", columnValueArgs(column, filters, reader.callerId, scopeOf(reader, removed, timeZone)));
   if (error) return internalError(request, error, "column values");
   const rows = (data ?? []) as Row[];
@@ -434,9 +438,10 @@ async function handleFolders(reader: Reader, request: Request, params: URLSearch
   const record = params.get("record") ?? "";
   const recordId = params.get("recordId") ?? "";
   if (!(record in REGISTER) || !isUuid(recordId)) return jsonResponse({ error: "Invalid record." }, request, 400);
-  const { timeZone } = await loadOrgLocale(serviceClient);
+  const { timeZone, foldersEnabled } = await loadOrgLocale(serviceClient);
+  if (!foldersEnabled) return jsonResponse({ folders: [] }, request);
   const [{ data, error }, files] = await Promise.all([
-    foldersFor(serviceClient, reader.callerId, "id, parent_id, name, restricted")
+    foldersFor(serviceClient, reader.callerId, "id, parent_id, name, restricted, custom")
       .eq(folderOwner(record), recordId)
       .order("name"),
     // The files the caller's list would show here, so a count never gives away one it hides.
@@ -455,6 +460,7 @@ async function handleFolders(reader: Reader, request: Request, params: URLSearch
         name: f.name,
         restricted: f.restricted === true,
         files: inFolder.get(String(f.id)) ?? 0,
+        custom: f.custom && typeof f.custom === "object" ? f.custom : {},
       })),
   }, request);
 }
@@ -462,8 +468,9 @@ async function handleFolders(reader: Reader, request: Request, params: URLSearch
 /** Every folder the caller sees, on every record (or one team's), for the tree's search. */
 async function handleAllFolders(reader: Reader, request: Request) {
   const { serviceClient, callerId, teamId } = reader;
+  if (!(await loadOrgLocale(serviceClient)).foldersEnabled) return jsonResponse({ folders: [] }, request);
   const { data, error } = await selectAllRows(() => {
-    const q = foldersFor(serviceClient, callerId, "id, parent_id, name, restricted, client_id, engagement_id");
+    const q = foldersFor(serviceClient, callerId, "id, parent_id, name, restricted, client_id, engagement_id, custom");
     // A folder keeps its record's team.
     return (teamId ? q.eq("team_id", teamId) : q).order("id");
   });
@@ -477,6 +484,7 @@ async function handleAllFolders(reader: Reader, request: Request) {
         restricted: f.restricted === true,
         record: f.client_id ? "client" : "engagement",
         recordId: f.client_id ?? f.engagement_id,
+        custom: f.custom && typeof f.custom === "object" ? f.custom : {},
       })),
   }, request);
 }
@@ -1349,13 +1357,21 @@ async function folderKeeperRefusal(ctx: MutationContext): Promise<Response | nul
   return jsonResponse({ error: "Only someone who can change every document can keep folders." }, ctx.request, 403);
 }
 
+/** With folders switched off, the response that refuses a folder action; null when they are on. */
+async function foldersOffRefusal(ctx: MutationContext): Promise<Response | null> {
+  const off = switchedOffError(await loadOrgLocale(ctx.serviceClient), { client: false, engagement: false, folder: true });
+  return off ? jsonResponse({ error: off }, ctx.request, 400) : null;
+}
+
 /** The folder a mutation names, if the caller can edit it, or the response that refuses it. */
 async function namedFolder(ctx: MutationContext, id: unknown): Promise<Row | Response> {
+  const off = await foldersOffRefusal(ctx);
+  if (off) return off;
   if (typeof id !== "string" || !isUuid(id)) return jsonResponse({ error: "Invalid folder." }, ctx.request, 400);
   const place = await namedPlace(ctx, "folder", id, "write");
   if (place instanceof Response) return place;
   const { data, error } = await ctx.serviceClient
-    .from("document_folders").select("id, client_id, engagement_id, parent_id, name").eq("id", id).maybeSingle();
+    .from("document_folders").select("id, client_id, engagement_id, parent_id, name, team_id, custom").eq("id", id).maybeSingle();
   if (error) return internalError(ctx.request, error, "read folder");
   if (!data) return jsonResponse({ error: "Folder not found." }, ctx.request, 404);
   return data as Row;
@@ -1364,11 +1380,12 @@ async function namedFolder(ctx: MutationContext, id: unknown): Promise<Row | Res
 const SAME_NAME = "A folder of that name is already here.";
 const isDuplicate = (error: unknown) => (error as { code?: string } | null)?.code === "23505";
 
-/** POST { record, recordId, parentId?, name }: a new folder on a client or
- *  an engagement, or inside one of its folders. */
+/** POST { record, recordId, parentId?, name, custom? }: a new folder on a
+ *  client or an engagement, or inside one of its folders. `custom` answers
+ *  the folder form's fields. */
 async function handleCreateFolder(ctx: MutationContext): Promise<Response> {
   const { serviceClient, callerId, request, payload } = ctx;
-  const refused = await folderKeeperRefusal(ctx);
+  const refused = (await foldersOffRefusal(ctx)) ?? (await folderKeeperRefusal(ctx));
   if (refused) return refused;
   const record = typeof payload.record === "string" ? payload.record : "";
   const recordId = typeof payload.recordId === "string" ? payload.recordId : "";
@@ -1378,20 +1395,31 @@ async function handleCreateFolder(ctx: MutationContext): Promise<Response> {
 
   // It needs Can edit where it goes: the folder it sits in, or the record itself.
   let parentId: string | null = null;
+  let teamId: string;
   if (payload.parentId) {
     const parent = await namedFolder(ctx, payload.parentId);
     if (parent instanceof Response) return parent;
     // A folder sits inside a folder of the same record.
     if (parent[folderOwner(record)] !== recordId) return jsonResponse({ error: "That folder is on another record." }, request, 400);
     parentId = String(parent.id);
+    teamId = String(parent.team_id);
   } else {
     const place = await namedPlace(ctx, record, recordId, "write");
     if (place instanceof Response) return place;
+    teamId = place.teamId;
   }
+  // Checked even when nothing is sent, since a field may be required.
+  let answers;
+  try {
+    answers = await checkFormAnswers(serviceClient, "folder", teamId, payload.custom ?? {});
+  } catch (fieldsError) {
+    return internalError(request, fieldsError, "read folder fields");
+  }
+  if (!answers.ok) return jsonResponse({ error: answers.error }, request, 400);
 
   const { data, error } = await serviceClient
     .from("document_folders")
-    .insert({ [folderOwner(record)]: recordId, parent_id: parentId, name: parsed.name, created_by: callerId })
+    .insert({ [folderOwner(record)]: recordId, parent_id: parentId, name: parsed.name, custom: answers.values, created_by: callerId })
     .select("id")
     .single();
   if (isDuplicate(error)) return jsonResponse({ error: SAME_NAME }, request, 409);
@@ -1401,7 +1429,7 @@ async function handleCreateFolder(ctx: MutationContext): Promise<Response> {
   return jsonResponse({ message: "Folder created.", id: data.id }, request);
 }
 
-/** POST { folderId, name } */
+/** POST { folderId, name, custom? }: without `custom` its answers stay as they are. */
 async function handleRenameFolder(ctx: MutationContext): Promise<Response> {
   const { serviceClient, request, payload } = ctx;
   const refused = await folderKeeperRefusal(ctx);
@@ -1410,7 +1438,18 @@ async function handleRenameFolder(ctx: MutationContext): Promise<Response> {
   if (folder instanceof Response) return folder;
   const parsed = parseFolderName(payload.name);
   if (!parsed.ok) return jsonResponse({ error: parsed.error }, request, 400);
-  const { error } = await serviceClient.from("document_folders").update({ name: parsed.name }).eq("id", folder.id);
+  let custom: Record<string, string> | null = null;
+  if (payload.custom !== undefined) {
+    let answers;
+    try {
+      answers = await checkFormAnswers(serviceClient, "folder", String(folder.team_id), payload.custom, folder.custom);
+    } catch (fieldsError) {
+      return internalError(request, fieldsError, "read folder fields");
+    }
+    if (!answers.ok) return jsonResponse({ error: answers.error }, request, 400);
+    custom = answers.values;
+  }
+  const { error } = await serviceClient.from("document_folders").update({ name: parsed.name, ...(custom ? { custom } : {}) }).eq("id", folder.id);
   if (isDuplicate(error)) return jsonResponse({ error: SAME_NAME }, request, 409);
   if (error) return internalError(request, error, "rename folder");
   return jsonResponse({ message: "Folder renamed." }, request);
@@ -1943,7 +1982,7 @@ async function handleRemoveShare(ctx: MutationContext): Promise<Response> {
  *  template, leaving the folders it has. */
 async function handleApplyTemplate(ctx: MutationContext): Promise<Response> {
   const { serviceClient, callerId, request, payload } = ctx;
-  const refused = await folderKeeperRefusal(ctx);
+  const refused = (await foldersOffRefusal(ctx)) ?? (await folderKeeperRefusal(ctx));
   if (refused) return refused;
   const record = typeof payload.record === "string" ? payload.record : "";
   const recordId = typeof payload.recordId === "string" ? payload.recordId : "";

@@ -17,6 +17,8 @@ export interface OrgLocale {
   clientsEnabled: boolean;
   /** Off: the same for engagements. Never on without clients. */
   engagementsEnabled: boolean;
+  /** Off: no folders are shown or made, and every file sits on its record. Nothing is deleted. */
+  foldersEnabled: boolean;
 }
 
 /** What the organisation is before anyone sets anything. */
@@ -29,15 +31,17 @@ export const FALLBACK_LOCALE: OrgLocale = {
   dateFormat: "dd MMM yyyy",
   clientsEnabled: true,
   engagementsEnabled: true,
+  foldersEnabled: true,
 };
 
-/** Why a record can't name a client or an engagement, or null when it can. */
+/** Why a record can't name a client, an engagement or a folder, or null when it can. */
 export function switchedOffError(
-  locale: Pick<OrgLocale, "clientsEnabled" | "engagementsEnabled">,
-  names: { client: boolean; engagement: boolean },
+  locale: Pick<OrgLocale, "clientsEnabled" | "engagementsEnabled"> & Partial<Pick<OrgLocale, "foldersEnabled">>,
+  names: { client: boolean; engagement: boolean; folder?: boolean },
 ): string | null {
   if (names.client && !locale.clientsEnabled) return "Clients are switched off for this organisation.";
   if (names.engagement && !locale.engagementsEnabled) return "Engagements are switched off for this organisation.";
+  if (names.folder && locale.foldersEnabled === false) return "Folders are switched off for this organisation.";
   return null;
 }
 
@@ -61,7 +65,7 @@ export function effectiveCurrency(requested: string, locale: OrgLocale, blankMea
 export async function loadOrgLocale(serviceClient: Pick<ServiceClient, "from">): Promise<OrgLocale> {
   const { data, error } = await serviceClient
     .from("organisations")
-    .select("default_country_code, lock_country, default_currency, lock_currency, time_zone, date_format, clients_enabled, engagements_enabled")
+    .select("default_country_code, lock_country, default_currency, lock_currency, time_zone, date_format, clients_enabled, engagements_enabled, folders_enabled")
     .order("created_at")
     .limit(1)
     .maybeSingle();
@@ -78,5 +82,6 @@ export async function loadOrgLocale(serviceClient: Pick<ServiceClient, "from">):
     dateFormat: String(data.date_format ?? FALLBACK_LOCALE.dateFormat),
     clientsEnabled: data.clients_enabled !== false,
     engagementsEnabled: data.engagements_enabled !== false,
+    foldersEnabled: data.folders_enabled !== false,
   };
 }

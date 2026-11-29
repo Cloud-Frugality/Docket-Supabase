@@ -22,6 +22,7 @@ import { appToday } from "../_shared/app-date.ts";
 import { applyFolderTemplate } from "../_shared/folder-template-apply.ts";
 import { retentionRefusal } from "../_shared/file-approval.ts";
 import { logAdminEvent } from "../_shared/admin-events.ts";
+import { checkFormAnswers } from "../_shared/form-field-sets.ts";
 import {
   handleDeleteDocument,
   handleDocumentUploadUrl,
@@ -58,7 +59,7 @@ function detailsFrom(payload: Record<string, unknown>) {
  */
 async function buildSnapshot(serviceClient: ServiceClient, callerId: string, createdBy: string | null, teamId: string | null) {
   const CLIENT_COLUMNS =
-    "id, name, short_name, industry, country_code, primary_contact_name, primary_contact_email, archived_at, created_at, created_by, team_id, restricted, on_hold, teams(name)";
+    "id, name, short_name, industry, country_code, primary_contact_name, primary_contact_email, archived_at, created_at, created_by, team_id, restricted, on_hold, custom, teams(name)";
   const { data: clients, error: clientError } = await selectAllRows(() => {
     let query = clientsFor(serviceClient, callerId, CLIENT_COLUMNS);
     if (createdBy) query = query.eq("created_by", createdBy);
@@ -116,6 +117,8 @@ async function buildSnapshot(serviceClient: ServiceClient, callerId: string, cre
       teamName: str((client.teams as { name?: unknown } | null)?.name),
       restricted: client.restricted === true,
       onHold: client.on_hold === true,
+      // Answers to the client form's own fields, by field key.
+      custom: client.custom && typeof client.custom === "object" ? client.custom : {},
       isArchived: client.archived_at !== null && client.archived_at !== undefined,
       createdAtUtc: str(client.created_at),
       createdByDisplayName: typeof client.created_by === "string"
@@ -181,6 +184,14 @@ async function handleCreateClient(
   if (orgError ?? teamReadError) return internalError(request, orgError ?? teamReadError, "organisation");
   if (!team) return jsonResponse({ error: "That team does not exist." }, request, 400);
   if (team.is_active === false) return jsonResponse({ error: "That team is inactive. Pick an active team." }, request, 400);
+  // Checked even when nothing is sent, since a field may be required.
+  let answers;
+  try {
+    answers = await checkFormAnswers(ctx.serviceClient, "client", teamId, payload.custom ?? {});
+  } catch (fieldsError) {
+    return internalError(request, fieldsError, "read client fields");
+  }
+  if (!answers.ok) return jsonResponse({ error: answers.error }, request, 400);
 
   const { data: clientInsert, error: clientInsertError } = await ctx.serviceClient
     .from("clients")
@@ -192,6 +203,7 @@ async function handleCreateClient(
       short_name: details.shortName,
       primary_contact_name: details.primaryContactName,
       primary_contact_email: details.primaryContactEmail,
+      custom: answers.values,
       created_by: ctx.callerId,
       team_id: teamId,
     })
@@ -310,10 +322,22 @@ async function handleUpdateClient(
   if (inputError) return jsonResponse({ error: inputError }, request, 400);
 
   const { data: existing, error: readError } = await ctx.serviceClient
-    .from("clients").select("archived_at").eq("id", clientId).maybeSingle();
+    .from("clients").select("archived_at, team_id, custom").eq("id", clientId).maybeSingle();
   if (readError) return internalError(request, readError);
   if (!existing) return jsonResponse({ error: "Client not found." }, request, 404);
   if (existing.archived_at) return jsonResponse({ error: ARCHIVED_CLIENT }, request, 400);
+  // Not sent, its answers stay as they are, so an older app can still save.
+  let custom: Record<string, string> | null = null;
+  if (payload.custom !== undefined) {
+    let answers;
+    try {
+      answers = await checkFormAnswers(ctx.serviceClient, "client", String(existing.team_id), payload.custom, existing.custom);
+    } catch (fieldsError) {
+      return internalError(request, fieldsError, "read client fields");
+    }
+    if (!answers.ok) return jsonResponse({ error: answers.error }, request, 400);
+    custom = answers.values;
+  }
 
   const { error } = await ctx.serviceClient.from("clients").update({
     name: clientName,
@@ -322,6 +346,7 @@ async function handleUpdateClient(
     short_name: details.shortName,
     primary_contact_name: details.primaryContactName,
     primary_contact_email: details.primaryContactEmail,
+    ...(custom ? { custom } : {}),
     updated_at: new Date().toISOString(),
     updated_by: ctx.callerId,
   }).eq("id", clientId);

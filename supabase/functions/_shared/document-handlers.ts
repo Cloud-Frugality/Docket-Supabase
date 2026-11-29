@@ -18,7 +18,7 @@ import { fileNameClash, legacyMetadata, parseDocumentMetadata, removalRefusal, S
 import { placeHoldRefusal, retentionRefusal } from "./file-approval.ts";
 import { allowedDocumentTypes } from "./document-categories.ts";
 import { appToday } from "./app-date.ts";
-import { loadOrgLocale } from "./organisation-locale.ts";
+import { loadOrgLocale, switchedOffError } from "./organisation-locale.ts";
 import type { ServiceClient } from "./service-client.ts";
 import { fileCanEdit, placeFor, placeHold, registerFor } from "./document-access-load.ts";
 import { VIEW_ONLY } from "./document-access.ts";
@@ -464,6 +464,8 @@ export async function handleRegisterDocument(
   if (payload.folderId && !versionOf && (cfg.record === "client" || cfg.record === "engagement")) {
     const named = typeof payload.folderId === "string" ? payload.folderId : "";
     if (!isUuid(named)) return jsonResponse({ error: "Invalid folder." }, request, 400);
+    const off = switchedOffError(await loadOrgLocale(serviceClient), { client: false, engagement: false, folder: true });
+    if (off) return jsonResponse({ error: off }, request, 400);
     let place;
     try {
       place = await placeFor(serviceClient, callerId, "folder", named);

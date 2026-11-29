@@ -3,6 +3,7 @@
 import { DOCUMENT_STATUSES } from "./document-rules.ts";
 import { APPROVAL_STATES } from "./file-approval.ts";
 import { isUuid } from "./validation.ts";
+import { isFieldKey, MAX_FIELD_VALUE } from "./document-fields.ts";
 
 const RECORDS = ["client", "engagement"];
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -11,6 +12,9 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 export const MAX_CREATED_DAYS = 31;
 /** The most values one column offers. */
 export const MAX_COLUMN_VALUES = 500;
+/** The most category fields one list filters on, and the most answers each names. */
+export const MAX_CUSTOM_FILTERS = 12;
+export const MAX_CUSTOM_VALUES = 100;
 
 /**
  * Free text as it goes into a filter. PostgREST's or() syntax gives commas,
@@ -44,6 +48,39 @@ export interface ListFilters {
   effective: string;
   /** Days (yyyy-mm-dd) in the organisation's zone. */
   createdOn: string[];
+  /** Answers to category fields: a file matches when its answer to each key is one of that key's values. */
+  custom: CustomFilter[];
+}
+
+export interface CustomFilter {
+  key: string;
+  values: string[];
+}
+
+const CUSTOM_ERROR = "custom must be an object of field keys, each with a list of answers.";
+
+/** `custom` as sent: JSON such as {"risk":["High","Low"]}. A key with no answers is left out. */
+export function parseCustomFilter(raw: string | null): CustomFilter[] | { error: string } {
+  if (!raw) return [];
+  let sent: unknown;
+  try {
+    sent = JSON.parse(raw);
+  } catch {
+    return { error: CUSTOM_ERROR };
+  }
+  if (!sent || typeof sent !== "object" || Array.isArray(sent)) return { error: CUSTOM_ERROR };
+  const entries = Object.entries(sent as Record<string, unknown>);
+  if (entries.length > MAX_CUSTOM_FILTERS) return { error: `Filter on ${MAX_CUSTOM_FILTERS} fields or fewer.` };
+  const filters: CustomFilter[] = [];
+  for (const [key, list] of entries) {
+    if (!isFieldKey(key) || !Array.isArray(list)) return { error: CUSTOM_ERROR };
+    if (list.length > MAX_CUSTOM_VALUES) return { error: `Pick ${MAX_CUSTOM_VALUES} answers or fewer for one field.` };
+    if (list.some((v) => typeof v !== "string" && typeof v !== "number")) return { error: CUSTOM_ERROR };
+    const values = [...new Set(list.map((v) => String(v).trim()).filter(Boolean))];
+    if (values.some((v) => v.length > MAX_FIELD_VALUE)) return { error: CUSTOM_ERROR };
+    if (values.length > 0) filters.push({ key, values });
+  }
+  return filters;
 }
 
 const listOf = (params: URLSearchParams, name: string) =>
@@ -56,6 +93,8 @@ export function parseListFilters(params: URLSearchParams): ListFilters | { error
   const createdOn = [...new Set(listOf(params, "createdOn"))].sort();
   if (!createdOn.every(isDay)) return { error: "createdOn must be days written yyyy-MM-dd." };
   if (createdOn.length > MAX_CREATED_DAYS) return { error: `Pick ${MAX_CREATED_DAYS} days or fewer.` };
+  const custom = parseCustomFilter(params.get("custom"));
+  if ("error" in custom) return custom;
   const folderId = params.get("folderId") ?? "";
   const inFolder = isUuid(folderId);
   return {
@@ -78,6 +117,7 @@ export function parseListFilters(params: URLSearchParams): ListFilters | { error
     nameContains: searchText(params.get("nameContains")),
     effective: params.get("effective") ?? "",
     createdOn,
+    custom,
   };
 }
 
@@ -117,7 +157,13 @@ const VALUE_COLUMNS: Record<string, keyof ListFilters> = {
   status: "statuses",
 };
 
-export const isValueColumn = (column: string) => Object.hasOwn(VALUE_COLUMNS, column);
+/** The field key of a custom:<key> column, or null when it is another column. */
+export function customColumnKey(column: string): string | null {
+  const key = column.startsWith("custom:") ? column.slice("custom:".length) : "";
+  return isFieldKey(key) ? key : null;
+}
+
+export const isValueColumn = (column: string) => Object.hasOwn(VALUE_COLUMNS, column) || customColumnKey(column) !== null;
 
 /** Who is asking, as a list knows them. */
 export interface ListScope {
@@ -155,9 +201,13 @@ export function listArgs(filters: ListFilters, scope: ListScope): Record<string,
  * the cap is asked for, to know whether there are more.
  */
 export function columnValueArgs(column: string, filters: ListFilters, callerId: string, scope: ListScope): Record<string, unknown> {
+  const key = customColumnKey(column);
+  const others = key
+    ? { ...filters, custom: filters.custom.filter((f) => f.key !== key) }
+    : { ...filters, [VALUE_COLUMNS[column]]: [] };
   return {
     p_user: callerId,
-    p_args: listArgs({ ...filters, [VALUE_COLUMNS[column]]: [] }, scope),
+    p_args: listArgs(others, scope),
     p_column: column,
     p_limit: MAX_COLUMN_VALUES + 1,
   };

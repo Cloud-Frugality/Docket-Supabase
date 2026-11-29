@@ -24,6 +24,7 @@ import { isLiveEntityOf } from "../_shared/legal-entities.ts";
 import { isOffered } from "../_shared/list-links.ts";
 import { applyFolderTemplate } from "../_shared/folder-template-apply.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
+import { checkFormAnswers } from "../_shared/form-field-sets.ts";
 
 // Engagements
 // An engagement belongs to a client, is its client's team's (a trigger keeps
@@ -127,7 +128,7 @@ async function handleListEngagements(ctx: RecordContext, request: Request, url: 
     let query = engagementsFor(
       serviceClient,
       ctx.callerId,
-      "id, client_id, name, status, start_date, end_date, country_code, reference, description, created_at, created_by, engagement_type_id, team_id, restricted, on_hold, engagement_types!inner(name), teams!inner(name), clients!inner(archived_at), our_entity_id, client_entity_id, our:legal_entities!engagements_our_entity_id_fkey(registered_name), theirs:legal_entities!engagements_client_entity_id_fkey(registered_name)",
+      "id, client_id, name, status, start_date, end_date, country_code, reference, description, created_at, created_by, engagement_type_id, team_id, restricted, on_hold, engagement_types!inner(name), teams!inner(name), clients!inner(archived_at), custom, our_entity_id, client_entity_id, our:legal_entities!engagements_our_entity_id_fkey(registered_name), theirs:legal_entities!engagements_client_entity_id_fkey(registered_name)",
     )
       // Archived engagements are history, never listed.
       .is("archived_at", null);
@@ -173,6 +174,8 @@ async function handleListEngagements(ctx: RecordContext, request: Request, url: 
       countryCode: str(e.country_code).trim(),
       reference: str(e.reference),
       description: str(e.description),
+      // Answers to the engagement form's own fields, by field key.
+      custom: e.custom && typeof e.custom === "object" ? e.custom : {},
       createdAtUtc: str(e.created_at),
       createdByDisplayName: typeof e.created_by === "string"
         ? (displayNameById.get(e.created_by) ?? "Unknown")
@@ -223,6 +226,14 @@ async function handleCreateEngagement(
   if (offerError) return jsonResponse({ error: offerError }, request, 400);
   const entityError = await entityChoiceError(serviceClient, clientId, fields);
   if (entityError) return jsonResponse({ error: entityError }, request, 400);
+  // Checked even when nothing is sent, since a field may be required.
+  let answers;
+  try {
+    answers = await checkFormAnswers(serviceClient, "engagement", refs.teamId, payload.custom ?? {});
+  } catch (fieldsError) {
+    return internalError(request, fieldsError, "read engagement fields");
+  }
+  if (!answers.ok) return jsonResponse({ error: answers.error }, request, 400);
 
   const { data: org, error: orgError } = await serviceClient
     .from("organisations").select("id").order("created_at").limit(1).single();
@@ -245,6 +256,7 @@ async function handleCreateEngagement(
       our_entity_id: fields.ourEntityId || null,
       client_entity_id: fields.clientEntityId || null,
       description: fields.description,
+      custom: answers.values,
       created_by: callerId,
     })
     .select("id")
@@ -309,7 +321,7 @@ async function handleUpdateEngagement(
   const refs = await referencesError(serviceClient, { clientId: existing.clientId, ...fields }, false);
   if ("error" in refs) return jsonResponse({ error: refs.error }, request, refs.statusCode);
   const { data: chosen } = await serviceClient
-    .from("engagements").select("our_entity_id, client_entity_id, engagement_type_id").eq("id", engagementId).maybeSingle();
+    .from("engagements").select("our_entity_id, client_entity_id, engagement_type_id, custom").eq("id", engagementId).maybeSingle();
   // The type it already has stays allowed; a new type is held to the business unit's list.
   if (chosen?.engagement_type_id !== fields.engagementTypeId) {
     const offerError = await typeOfferError(serviceClient, fields.engagementTypeId, existing.teamId);
@@ -320,6 +332,18 @@ async function handleUpdateEngagement(
     theirs: chosen?.client_entity_id ?? null,
   });
   if (entityError) return jsonResponse({ error: entityError }, request, 400);
+  // Not sent, its answers stay as they are, so an older app can still save.
+  let custom: Record<string, string> | null = null;
+  if (payload.custom !== undefined) {
+    let answers;
+    try {
+      answers = await checkFormAnswers(serviceClient, "engagement", existing.teamId, payload.custom, chosen?.custom);
+    } catch (fieldsError) {
+      return internalError(request, fieldsError, "read engagement fields");
+    }
+    if (!answers.ok) return jsonResponse({ error: answers.error }, request, 400);
+    custom = answers.values;
+  }
 
   const updatePayload: Record<string, unknown> = {
     name: fields.engagementName,
@@ -335,6 +359,7 @@ async function handleUpdateEngagement(
     updated_by: ctx.callerId,
   };
   if (status !== null) updatePayload.status = status;
+  if (custom) updatePayload.custom = custom;
 
   const { error } = await serviceClient.from("engagements").update(updatePayload).eq("id", engagementId);
   const duplicate = duplicateNameError(error);

@@ -1,5 +1,6 @@
 import type { ServiceClient } from "./service-client.ts";
 import { existingFolderPaths, pickTemplate, templateRows } from "./folder-templates.ts";
+import { loadOrgLocale } from "./organisation-locale.ts";
 
 type Row = Record<string, unknown>;
 
@@ -63,6 +64,8 @@ export async function applyFolderTemplate(
   target: { teamId: string | null; engagementTypeId: string | null } = { teamId: null, engagementTypeId: null },
 ): Promise<void> {
   try {
+    // With folders switched off a new record starts with none.
+    if (!(await loadOrgLocale(serviceClient)).foldersEnabled) return;
     await addTemplateFolders(serviceClient, record, recordId, callerId, target);
   } catch (error) {
     console.error("folder template", record, recordId, error);

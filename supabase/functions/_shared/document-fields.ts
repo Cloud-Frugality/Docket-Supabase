@@ -20,6 +20,8 @@ export interface CategoryField {
 }
 
 const KEY = /^[a-z0-9-]{1,40}$/;
+/** What a field key looks like: lower-case letters, digits and hyphens. */
+export const isFieldKey = (value: unknown): value is string => typeof value === "string" && KEY.test(value);
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const text = (value: unknown) => (typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "");
 
