@@ -1,74 +1,55 @@
 import type { ServiceClient } from "./service-client.ts";
-import { binCutoff } from "./document-rules.ts";
-import { logDocumentEvent } from "./document-events-log.ts";
 import { checkoutCutoff } from "./document-checkout.ts";
 
-// Removed versions are file_versions rows; a client's own files are in one
-// bucket and an engagement's in another, so each is a pass of its own.
-// `held` reads the hold on the place above each file, so one under a held
-// client or engagement is left out at the query.
-const BIN_TABLES = [
-  {
-    bucket: "client-documents",
-    record: "client",
-    held: "files!inner(engagement_id, clients!inner(on_hold))",
-    only: { column: "files.engagement_id", isNull: true },
-    holds: ["files.clients.on_hold"],
-  },
-  {
-    bucket: "engagement-documents",
-    record: "engagement",
-    held: "files!inner(engagement_id, engagements!inner(on_hold, clients!inner(on_hold)))",
-    only: { column: "files.engagement_id", isNull: false },
-    holds: ["files.engagements.on_hold", "files.engagements.clients.on_hold"],
-  },
-] as const;
-
-/** Files deleted per table on one pass. */
-const BATCH = 50;
+/** Removed versions deleted in one call to the database. */
+const BATCH = 500;
 
 /**
- * Deletes for good the removed files that have been in the recycle bin longer
- * than the organisation keeps them, one batch at a time. A file on hold or
- * still retained is left, however long it has been there, and so is every
- * file of a client or engagement that is on hold. Returns how many
- * went, so the nightly job (bin_sweep) knows when it is done; a failure is
- * logged and counts as none.
+ * Deletes for good one batch of the removed files that have been in the
+ * recycle bin longer than the organisation keeps them. The database picks them
+ * (sweep_bin: never a file on hold or still retained, nor one under a client or
+ * engagement on hold, by its own "today"), writes their history lines and
+ * deletes the rows together; their stored objects are removed here. Returns how
+ * many went, so the nightly job (bin_sweep) knows when it is done; a failure
+ * is logged and counts as none.
  */
-export async function sweepBin(serviceClient: ServiceClient, today: string): Promise<number> {
-  let deleted = 0;
+export async function sweepBin(serviceClient: ServiceClient): Promise<number> {
   try {
-    const { data: org, error: orgError } = await serviceClient
-      .from("organisations").select("bin_retention_days").order("created_at").limit(1).single();
-    if (orgError) throw orgError;
-    const days = typeof org.bin_retention_days === "number" ? org.bin_retention_days : null;
-    if (!days) return 0;
-    const cutoff = binCutoff(new Date(), days);
-    for (const { bucket, record, held, only, holds } of BIN_TABLES) {
-      let query = serviceClient
-        .from("file_versions")
-        .select(`id, storage_path, file_id, file_name, ${held}`)
-        .lt("archived_at", cutoff)
-        .eq("on_hold", false)
-        .or(`retain_until.is.null,retain_until.lte.${today}`);
-      query = only.isNull ? query.is(only.column, null) : query.not(only.column, "is", null);
-      for (const hold of holds) query = query.eq(hold, false);
-      const { data, error } = await query.order("archived_at").limit(BATCH);
-      if (error) throw error;
-      if (!data || data.length === 0) continue;
-      // Rows first: a leftover object is invisible, a row pointing at nothing is a broken download.
-      const { error: deleteError } = await serviceClient.from("file_versions").delete().in("id", data.map((d: Record<string, unknown>) => d.id));
-      if (deleteError) throw deleteError;
-      const { error: storageError } = await serviceClient.storage.from(bucket).remove(data.map((d: Record<string, unknown>) => String(d.storage_path)));
-      if (storageError) console.error(`recycle bin sweep: ${data.length} stored files left behind in ${bucket}`, storageError.message);
-      // No actor: the history reads this as the automatic clean-up.
-      for (const file of data) await logDocumentEvent(serviceClient, { ...file, family_id: file.file_id, record }, "deleted", null, `After ${days} days in the recycle bin`);
-      deleted += data.length;
+    const { data, error } = await serviceClient.rpc("sweep_bin", { p_limit: BATCH });
+    if (error) throw error;
+    const rows = (data ?? []) as Record<string, unknown>[];
+    // Rows first: a leftover object is invisible, a row pointing at nothing is a broken download.
+    for (const bucket of new Set(rows.map((r) => String(r.bucket)))) {
+      const paths = rows.filter((r) => r.bucket === bucket).map((r) => String(r.storage_path));
+      const { error: storageError } = await serviceClient.storage.from(bucket).remove(paths);
+      if (storageError) console.error(`recycle bin sweep: ${paths.length} stored files left behind in ${bucket}`, storageError.message);
     }
+    return rows.length;
   } catch (error) {
     console.error("recycle bin sweep", error);
+    return 0;
   }
-  return deleted;
+}
+
+/** Rows of each kind trimmed in one call to the database. */
+export const TRIM_BATCH = 5000;
+
+/**
+ * Trims one batch of what only grows (trim_history): "opened" lines older
+ * than the organisation keeps them, sync log lines older than 90 days and
+ * rate-limit buckets left for a day. Returns how many of each went; a failure
+ * is logged and counts as none.
+ */
+export async function trimHistory(serviceClient: ServiceClient): Promise<{ opened: number; syncLog: number; rateLimits: number }> {
+  try {
+    const { data, error } = await serviceClient.rpc("trim_history", { p_limit: TRIM_BATCH });
+    if (error) throw error;
+    const went = (data ?? {}) as Record<string, unknown>;
+    return { opened: Number(went.opened ?? 0), syncLog: Number(went.syncLog ?? 0), rateLimits: Number(went.rateLimits ?? 0) };
+  } catch (error) {
+    console.error("history trim", error);
+    return { opened: 0, syncLog: 0, rateLimits: 0 };
+  }
 }
 
 // An upload is given a path before it is filed. One never filed (the app was

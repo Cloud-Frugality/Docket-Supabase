@@ -1,5 +1,5 @@
 import type { ServiceClient } from "./service-client.ts";
-import { selectAllRows, selectForIds } from "./paging.ts";
+import { selectForIds } from "./paging.ts";
 import { approverPool, groupPool, ruleFor, type ApprovalRule } from "./file-approval.ts";
 
 // Where each waiting file's approval goes, read for many files at once: the
@@ -36,8 +36,7 @@ export async function loadRouting(serviceClient: ServiceClient, rows: readonly R
   const rulesBy = (column: string, list: string[]) =>
     selectForIds(list, (chunk) => serviceClient.from("approval_rules").select(ruleColumns).in(column, chunk).order("id"));
 
-  const [categories, teamRules, clientRules, engagementRules, approvers, admins] = await Promise.all([
-    selectAllRows(() => serviceClient.from("document_categories").select("id, name").order("id")),
+  const [teamRules, clientRules, engagementRules, approvers, admins] = await Promise.all([
     rulesBy("team_id", teamIds),
     rulesBy("client_id", ids(rows, (r) => r.client_id)),
     rulesBy("engagement_id", ids(rows, engagementOf)),
@@ -46,10 +45,9 @@ export async function loadRouting(serviceClient: ServiceClient, rows: readonly R
     selectForIds(teamIds, (chunk) =>
       serviceClient.from("team_members").select("team_id, user_id").eq("role", "team_admin").in("team_id", chunk).order("id")),
   ]);
-  const failed = categories.error ?? teamRules.error ?? clientRules.error ?? engagementRules.error ?? approvers.error ?? admins.error;
+  const failed = teamRules.error ?? clientRules.error ?? engagementRules.error ?? approvers.error ?? admins.error;
   if (failed) throw failed;
 
-  const categoryId = new Map(categories.data.map((c) => [String(c.name), String(c.id)]));
   const rules: ApprovalRule[] = [...teamRules.data, ...clientRules.data, ...engagementRules.data].map((r) => ({
     teamId: (r.team_id as string | null) ?? null,
     clientId: (r.client_id as string | null) ?? null,
@@ -63,7 +61,7 @@ export async function loadRouting(serviceClient: ServiceClient, rows: readonly R
       engagementId: (engagementOf(row) as string | null) ?? null,
       clientId: typeof row.client_id === "string" ? row.client_id : null,
       teamId: typeof row.team_id === "string" ? row.team_id : null,
-      categoryId: categoryId.get(String(row.document_type)) ?? null,
+      categoryId: typeof row.category_id === "string" ? row.category_id : null,
     }));
   }
 

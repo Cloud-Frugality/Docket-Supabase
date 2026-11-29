@@ -213,7 +213,7 @@ export function columnValueArgs(column: string, filters: ListFilters, callerId: 
   };
 }
 
-/** The most files one batch names. */
+/** The most files one batch names and still runs in the request. More goes to a background job. */
 export const MAX_BATCH_ITEMS = 200;
 
 export const BATCH_ACTIONS = ["remove", "restore", "purge", "submit", "dispose", "extend_retention", "move", "copy"] as const;
@@ -224,11 +224,14 @@ export interface BatchItem {
   documentId: string;
 }
 
-/** What a batch request asks for, or why it is refused. */
-export function parseBatch(payload: Record<string, unknown>): { ok: true; action: BatchAction; items: BatchItem[] } | { ok: false; error: string } {
+/** What a batch request asks for, or why it is refused. `max` is the most files it may name. */
+export function parseBatch(
+  payload: Record<string, unknown>,
+  max: number = MAX_BATCH_ITEMS,
+): { ok: true; action: BatchAction; items: BatchItem[] } | { ok: false; error: string } {
   if (!(BATCH_ACTIONS as readonly unknown[]).includes(payload.do)) return { ok: false, error: `do must be one of: ${BATCH_ACTIONS.join(", ")}.` };
   if (!Array.isArray(payload.items) || payload.items.length === 0) return { ok: false, error: "Name at least one file." };
-  if (payload.items.length > MAX_BATCH_ITEMS) return { ok: false, error: `That is too many files at once. Send ${MAX_BATCH_ITEMS} or fewer.` };
+  if (payload.items.length > max) return { ok: false, error: `That is too many files at once. Send ${max.toLocaleString("en-GB")} or fewer.` };
   const items: BatchItem[] = [];
   for (const raw of payload.items) {
     const item = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};

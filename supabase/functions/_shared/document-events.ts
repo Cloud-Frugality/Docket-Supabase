@@ -23,6 +23,8 @@ export const DOCUMENT_EVENTS = [
   // Someone said they are editing it, and when they (or an admin) said they had finished.
   "checked_out",
   "checked_in",
+  // A bulk upload whose content check found something; the detail says what.
+  "refused",
 ] as const;
 export type DocumentEvent = (typeof DOCUMENT_EVENTS)[number];
 

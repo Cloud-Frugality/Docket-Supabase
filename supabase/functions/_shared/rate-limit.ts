@@ -38,6 +38,17 @@ export function takeHeavyReadToken(serviceClient: Pick<ServiceClient, "rpc">, ca
   return takeRateLimitToken(serviceClient, `read:${callerId}`, 60, 2);
 }
 
+/**
+ * One token for a bulk upload request (up to 100 files each), apart from the
+ * one-at-a-time changes: a burst of 20, then 1 a second.
+ */
+export function takeBulkToken(serviceClient: Pick<ServiceClient, "rpc">, callerId: string): Promise<boolean> {
+  return takeRateLimitToken(serviceClient, `bulk:${callerId}`, 20, 1);
+}
+
+/** The requests that take a bulk token instead of the usual one. */
+export const BULK_ACTIONS: readonly string[] = ["register_documents", "document_upload_urls"];
+
 /** The standard refusal payload for a rate-limited caller. */
 export const RATE_LIMIT_RESPONSE = {
   status: 429,

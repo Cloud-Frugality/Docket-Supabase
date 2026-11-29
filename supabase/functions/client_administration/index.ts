@@ -1,6 +1,6 @@
 import { internalError, jsonResponse } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
-import { RATE_LIMIT_RESPONSE, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { BULK_ACTIONS, RATE_LIMIT_RESPONSE, takeBulkToken, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { isCountryCode, isDisplayName, isUuid, MAX_NAME, overMaxLength } from "../_shared/validation.ts";
@@ -9,7 +9,6 @@ import { callerLevel, callerTeams, LEVEL_OWN, requirePermission, type AccessActi
 import {
   ARCHIVED_CLIENT,
   clientCreateError,
-  clientDeleteError,
   clientDetailsError,
   duplicateNameError,
 } from "../_shared/engagement-rules.ts";
@@ -18,18 +17,21 @@ import { clientDocumentConfig, clientRefusal, type RecordContext } from "../_sha
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { listEntities, saveEntity } from "../_shared/legal-entities.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
-import { appToday } from "../_shared/app-date.ts";
 import { applyFolderTemplate } from "../_shared/folder-template-apply.ts";
-import { retentionRefusal } from "../_shared/file-approval.ts";
 import { logAdminEvent } from "../_shared/admin-events.ts";
+import { clientToDelete, logClientDeleted, removeStored } from "../_shared/client-delete.ts";
+import { BIG_DELETE_VERSIONS } from "../_shared/jobs.ts";
+import { queueJob } from "../_shared/job-store.ts";
 import { checkFormAnswers } from "../_shared/form-field-sets.ts";
 import {
   handleDeleteDocument,
   handleDocumentUploadUrl,
+  handleDocumentUploadUrls,
   handleDocumentUrl,
   handleListDocuments,
   handlePurgeDocument,
   handleRegisterDocument,
+  handleRegisterDocuments,
   handleRestoreDocument,
   handleUpdateDocument,
 } from "../_shared/document-handlers.ts";
@@ -360,63 +362,53 @@ async function handleUpdateClient(
   return jsonResponse({ message: "Client updated." }, request);
 }
 
-/** Clears stored files whose rows have gone. One left behind is seen by nobody, so a failure is logged, not raised. */
-async function removeStored(serviceClient: ServiceClient, bucket: string, paths: string[]): Promise<void> {
-  const CHUNK = 500;
-  for (let i = 0; i < paths.length; i += CHUNK) {
-    const chunk = paths.slice(i, i + CHUNK);
-    const { error } = await serviceClient.storage.from(bucket).remove(chunk);
-    if (error) console.error(`delete client: ${chunk.length} stored files left behind in ${bucket}`, error.message);
-  }
-}
-
 // Deleting outright is for global admins only; everyone else archives. Its
-// engagements and every file under it go with it.
+// engagements and every file under it go with it. A client with a great many
+// files is deleted by a background job, and the answer carries its jobId.
 async function handleDeleteClient(
   ctx: RecordContext,
   request: Request,
   payload: Record<string, unknown>,
 ): Promise<Response> {
-  const teamError = clientDeleteError(ctx.teams);
-  if (teamError) return jsonResponse({ error: teamError }, request, 403);
   const clientId = typeof payload.clientId === "string" ? payload.clientId.trim() : "";
   if (!isUuid(clientId)) {
     return jsonResponse({ error: "Invalid clientId." }, request, 400);
   }
+  let client;
+  try {
+    client = await clientToDelete(ctx.serviceClient, ctx.teams, clientId);
+  } catch (readError) {
+    return internalError(request, readError, "read client");
+  }
+  if ("error" in client) return jsonResponse({ error: client.error }, request, client.status);
 
-  const { data: client, error: clientError } = await ctx.serviceClient.from("clients").select("name, team_id, on_hold").eq("id", clientId).maybeSingle();
-  if (clientError) return internalError(request, clientError, "read client");
-  if (!client) return jsonResponse({ error: "Client not found." }, request, 404);
-  // A hold keeps everything under it, so the client stays too.
-  if (client.on_hold) return jsonResponse({ error: "This client is on hold, so it can't be deleted. Archive it instead." }, request, 400);
+  if (client.versions > BIG_DELETE_VERSIONS) {
+    try {
+      // Asked twice, it is still one job.
+      const { data: waiting, error: waitingError } = await ctx.serviceClient
+        .from("jobs").select("id").eq("kind", "delete_client").eq("payload->>clientId", clientId).in("state", ["queued", "running"]).limit(1);
+      if (waitingError) throw waitingError;
+      const jobId = waiting?.[0]?.id ?? await queueJob(ctx.serviceClient, {
+        kind: "delete_client",
+        teamId: client.teamId,
+        createdBy: ctx.callerId,
+        payload: { clientId, name: client.name },
+        total: client.versions,
+      });
+      return jsonResponse({ message: "This client is being deleted in the background.", jobId }, request);
+    } catch (queueError) {
+      return internalError(request, queueError, "queue client delete");
+    }
+  }
 
-  // The rows cascade with the client but the storage objects don't. Paged,
-  // because an unranged read stops at 1,000 and the rest would be left in storage.
-  // Every version of every file under the client, its engagements' included: a file's client is always set.
+  // The rows cascade with the client but the storage objects don't, so their
+  // paths are read first. Every version of every file under the client, its
+  // engagements' included: a file's client is always set.
   const documents = await selectAllRows(() =>
-    ctx.serviceClient.from("file_versions").select("id, storage_path, on_hold, retain_until, files!inner(client_id, engagement_id)")
+    ctx.serviceClient.from("file_versions").select("id, storage_path, files!inner(client_id, engagement_id)")
       .eq("files.client_id", clientId).order("id")
   );
-  const engagementRows = await selectAllRows(() => ctx.serviceClient.from("engagements").select("id, on_hold").eq("client_id", clientId).order("id"));
-  const readError = documents.error ?? engagementRows.error;
-  if (readError) return internalError(request, readError, "read client files");
-  const heldEngagements = engagementRows.data.filter((e) => e.on_hold === true).length;
-  if (heldEngagements > 0) {
-    return jsonResponse({
-      error: `${heldEngagements} of this client's ${heldEngagements === 1 ? "engagements is" : "engagements are"} on hold, so it can't be deleted. Archive it instead.`,
-    }, request, 400);
-  }
-
-  // A held or retained file keeps its client: the database would refuse the
-  // delete anyway, so say why first.
-  const today = appToday(new Date(), (await loadOrgLocale(ctx.serviceClient)).timeZone);
-  const kept = documents.data
-    .filter((d) => retentionRefusal({ onHold: d.on_hold === true, retainUntil: typeof d.retain_until === "string" ? d.retain_until : null }, today)).length;
-  if (kept > 0) {
-    return jsonResponse({
-      error: `${kept} of this client's ${kept === 1 ? "files is" : "files are"} on hold or still retained, so it can't be deleted. Archive it instead.`,
-    }, request, 400);
-  }
+  if (documents.error) return internalError(request, documents.error, "read client files");
 
   const { error } = await ctx.serviceClient.from("clients").delete().eq("id", clientId);
   if (error) {
@@ -426,14 +418,7 @@ async function handleDeleteClient(
   const onEngagement = (d: Record<string, unknown>) => typeof (d.files as Record<string, unknown> | null)?.engagement_id === "string";
   await removeStored(ctx.serviceClient, "client-documents", documents.data.filter((d) => !onEngagement(d)).map((d) => String(d.storage_path)));
   await removeStored(ctx.serviceClient, "engagement-documents", documents.data.filter(onEngagement).map((d) => String(d.storage_path)));
-  await logAdminEvent(ctx.serviceClient, {
-    actor: ctx.callerId,
-    action: "client_deleted",
-    targetKind: "client",
-    targetId: clientId,
-    teamId: typeof client.team_id === "string" ? client.team_id : null,
-    detail: { name: client.name, files: documents.data.length },
-  });
+  await logClientDeleted(ctx.serviceClient, ctx.callerId, clientId, client, documents.data.length);
 
   return jsonResponse({ message: "Client deleted." }, request);
 }
@@ -479,6 +464,17 @@ const MUTATIONS: Record<string, {
     run: (ctx, request, payload) =>
       handleRegisterDocument(ctx, clientDocumentConfig(ctx), request, { ...payload, entityId: payload.clientId }),
   },
+  // The same two steps for up to 100 files in one request each.
+  document_upload_urls: {
+    permission: "write",
+    run: (ctx, request, payload) =>
+      handleDocumentUploadUrls(ctx, clientDocumentConfig(ctx), request, { ...payload, entityId: payload.clientId }),
+  },
+  register_documents: {
+    permission: "write",
+    run: (ctx, request, payload) =>
+      handleRegisterDocuments(ctx, clientDocumentConfig(ctx), request, { ...payload, entityId: payload.clientId }),
+  },
   // Removing, restoring and erasing a file only need read on the record (editing
   // details still needs write, like uploading). The shared handler decides who
   // may (document-rules.ts), so an uploader without delete on the record and a
@@ -504,9 +500,18 @@ const MUTATIONS: Record<string, {
 Deno.serve((request) =>
   withAuthorizedCaller(request, async ({ request, serviceClient, callerId }) => {
 
-    // One rate-limit token per mutating request.
+    // One rate-limit token per mutating request. A bulk upload takes its
+    // from a bucket of its own, so the request is read first to know which.
+    let payload: Record<string, unknown> = {};
     if (request.method !== "GET") {
-      const allowed = await takeRateLimitToken(serviceClient, `client:${callerId}`, 40, 1);
+      try {
+        payload = await request.json();
+      } catch {
+        payload = {};
+      }
+      const allowed = BULK_ACTIONS.includes(String(payload.action).trim().toLowerCase())
+        ? await takeBulkToken(serviceClient, callerId)
+        : await takeRateLimitToken(serviceClient, `client:${callerId}`, 40, 1);
       if (!allowed) return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
     }
 
@@ -549,13 +554,6 @@ Deno.serve((request) =>
   }
 
   // Mutations
-  let payload: Record<string, unknown> = {};
-  try {
-    payload = await request.json();
-  } catch {
-    payload = {};
-  }
-
   const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";
 
   const mutation = Object.hasOwn(MUTATIONS, action) ? MUTATIONS[action] : undefined;

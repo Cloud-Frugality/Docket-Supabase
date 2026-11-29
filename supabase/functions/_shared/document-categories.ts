@@ -57,5 +57,6 @@ export async function allowedDocumentTypes(
     types: rows.filter((c) => c.name === keep || (c.is_active === true && offered(c))).map((c) => String(c.name)),
     binding: rows.filter((c) => c.is_binding === true).map((c) => String(c.name)),
     fields: Object.fromEntries(rows.map((c) => [String(c.name), effectiveFields(storedFields(c.fields), additions.get(String(c.id)) ?? [])])),
+    ids: Object.fromEntries(rows.map((c) => [String(c.name), String(c.id)])),
   };
 }

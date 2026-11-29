@@ -17,9 +17,9 @@ import { placeRefusal } from "../_shared/document-access.ts";
 import { logAdminEvent } from "../_shared/admin-events.ts";
 import { engagementDocumentConfig, getEngagement, recordPlaceError, type RecordContext } from "../_shared/record-documents.ts";
 import { selectAllRows } from "../_shared/paging.ts";
-import { handleDeleteDocument as sharedDeleteDocument, handleDocumentUploadUrl as sharedDocumentUploadUrl, handleDocumentUrl as sharedDocumentUrl, handleListDocuments as sharedListDocuments, handlePurgeDocument as sharedPurgeDocument, handleRegisterDocument as sharedRegisterDocument, handleRestoreDocument as sharedRestoreDocument, handleUpdateDocument as sharedUpdateDocument } from "../_shared/document-handlers.ts";
+import { handleDeleteDocument as sharedDeleteDocument, handleDocumentUploadUrl as sharedDocumentUploadUrl, handleDocumentUploadUrls as sharedDocumentUploadUrls, handleRegisterDocuments as sharedRegisterDocuments, handleDocumentUrl as sharedDocumentUrl, handleListDocuments as sharedListDocuments, handlePurgeDocument as sharedPurgeDocument, handleRegisterDocument as sharedRegisterDocument, handleRestoreDocument as sharedRestoreDocument, handleUpdateDocument as sharedUpdateDocument } from "../_shared/document-handlers.ts";
 import { callerLevel, callerTeams, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
-import { RATE_LIMIT_RESPONSE, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { BULK_ACTIONS, RATE_LIMIT_RESPONSE, takeBulkToken, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { isLiveEntityOf } from "../_shared/legal-entities.ts";
 import { isOffered } from "../_shared/list-links.ts";
 import { applyFolderTemplate } from "../_shared/folder-template-apply.ts";
@@ -537,6 +537,17 @@ const MUTATIONS: Record<string, { permission: AccessAction; run: MutationRun }> 
     run: (ctx, request, payload) =>
       sharedRegisterDocument(ctx, engagementDocumentConfig(ctx), request, { ...payload, entityId: payload.engagementId }),
   },
+  // The same two steps for up to 100 files in one request each.
+  document_upload_urls: {
+    permission: "write",
+    run: (ctx, request, payload) =>
+      sharedDocumentUploadUrls(ctx, engagementDocumentConfig(ctx), request, { ...payload, entityId: payload.engagementId }),
+  },
+  register_documents: {
+    permission: "write",
+    run: (ctx, request, payload) =>
+      sharedRegisterDocuments(ctx, engagementDocumentConfig(ctx), request, { ...payload, entityId: payload.engagementId }),
+  },
   // Removing, restoring and erasing a file only need read on the record (editing
   // details still needs write, like uploading). The shared handler decides who
   // may (document-rules.ts), so an uploader without delete on the record and a
@@ -606,9 +617,6 @@ Deno.serve((request) =>
   }
 
   // Mutations
-  // One rate-limit token per mutating request.
-  const allowed = await takeRateLimitToken(ctx.serviceClient, `engagement:${ctx.callerId}`, 40, 0.5);
-  if (!allowed) return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
   let payload: Record<string, unknown> = {};
   try {
     payload = await request.json();
@@ -617,6 +625,11 @@ Deno.serve((request) =>
   }
 
   const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";
+  // One rate-limit token per mutating request; a bulk upload takes its from a bucket of its own.
+  const allowed = BULK_ACTIONS.includes(action)
+    ? await takeBulkToken(ctx.serviceClient, ctx.callerId)
+    : await takeRateLimitToken(ctx.serviceClient, `engagement:${ctx.callerId}`, 40, 0.5);
+  if (!allowed) return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
 
   const mutation = Object.hasOwn(MUTATIONS, action) ? MUTATIONS[action] : undefined;
   if (!mutation) return jsonResponse({ error: `Unknown action: ${action}` }, request, 400);

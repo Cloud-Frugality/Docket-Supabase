@@ -13,7 +13,7 @@ import { effectiveCountry, effectiveCurrency, loadOrgLocale } from "../_shared/o
 import { TERM_KEYS, cleanTerm } from "../_shared/terms.ts";
 import { idList } from "../_shared/list-links.ts";
 import { parseTemplateFolders } from "../_shared/folder-templates.ts";
-import { parseBinDays } from "../_shared/document-rules.ts";
+import { parseBinDays, parseOpenedMonths } from "../_shared/document-rules.ts";
 import { parseUploadRules, storedUploadRules, uploadMimeTypes } from "../_shared/upload-rules.ts";
 import { parseChecksOff, UPLOAD_CHECKS } from "../_shared/file-inspection.ts";
 import { parseCategoryFields, storedFields } from "../_shared/document-fields.ts";
@@ -57,7 +57,7 @@ async function roleInTeam(serviceClient: ServiceClient, teamId: string, userId: 
 async function theOrganisation(serviceClient: ServiceClient) {
   return await serviceClient
     .from("organisations")
-    .select("id, name, default_country_code, lock_country, default_currency, lock_currency, time_zone, date_format, clients_enabled, engagements_enabled, folders_enabled, allow_self_approval, bin_retention_days, upload_types, upload_max_mb, upload_checks_off, client_term, clients_term, engagement_term, engagements_term")
+    .select("id, name, default_country_code, lock_country, default_currency, lock_currency, time_zone, date_format, clients_enabled, engagements_enabled, folders_enabled, allow_self_approval, bin_retention_days, opened_events_keep_months, upload_types, upload_max_mb, upload_checks_off, client_term, clients_term, engagement_term, engagements_term")
     .order("created_at")
     .limit(1)
     .single();
@@ -545,6 +545,7 @@ Deno.serve((request) =>
         // On: someone may approve a document they wrote.
         allowSelfApproval: org.allow_self_approval === true,
         binRetentionDays: typeof org.bin_retention_days === "number" ? org.bin_retention_days : null,
+        openedEventsKeepMonths: typeof org.opened_events_keep_months === "number" ? org.opened_events_keep_months : null,
         // The kinds of file that may be uploaded, and how big one may be.
         uploadTypes: storedUploadRules(org.upload_types, org.upload_max_mb).types,
         uploadMaxMb: storedUploadRules(org.upload_types, org.upload_max_mb).maxMb,
@@ -810,6 +811,11 @@ Deno.serve((request) =>
       ? { ok: true as const, days: typeof org.bin_retention_days === "number" ? org.bin_retention_days : null }
       : parseBinDays(payload.binRetentionDays);
     if (!binDays.ok) return jsonResponse({ error: binDays.error }, request, 400);
+    // The same for how long "opened" history lines are kept; null keeps them for good.
+    const openedMonths = payload.openedEventsKeepMonths === undefined
+      ? { ok: true as const, months: typeof org.opened_events_keep_months === "number" ? org.opened_events_keep_months : null }
+      : parseOpenedMonths(payload.openedEventsKeepMonths);
+    if (!openedMonths.ok) return jsonResponse({ error: openedMonths.error }, request, 400);
     // What may be uploaded, changed only when both parts are sent.
     const upload = payload.uploadTypes === undefined || payload.uploadMaxMb === undefined
       ? null
@@ -836,6 +842,7 @@ Deno.serve((request) =>
         folders_enabled: foldersEnabled,
         allow_self_approval: allowSelfApproval,
         bin_retention_days: binDays.days,
+        opened_events_keep_months: openedMonths.months,
         updated_at: new Date().toISOString(),
         updated_by: callerId,
       })
@@ -869,6 +876,7 @@ Deno.serve((request) =>
       folders_enabled: foldersEnabled,
       allow_self_approval: allowSelfApproval,
       bin_retention_days: binDays.days,
+      opened_events_keep_months: openedMonths.months,
       default_country_code: country,
       lock_country: lockCountry,
       default_currency: currency,
@@ -1145,7 +1153,7 @@ Deno.serve((request) =>
 
     if (categoryId) {
       if (!isUuid(categoryId)) return jsonResponse({ error: "Invalid category id." }, request, 400);
-      // One transaction: a rename follows through to the files of that type.
+      // Files name their category by id, so a rename is this one row.
       const { data: found, error } = await serviceClient.rpc("update_document_category", {
         p_category_id: categoryId,
         p_name: details.name,
@@ -1206,11 +1214,13 @@ Deno.serve((request) =>
     const { data: category, error: readErr } = await serviceClient.from("document_categories").select("name").eq("id", categoryId).maybeSingle();
     if (readErr) return internalError(request, readErr, "category read");
     if (!category) return jsonResponse({ error: "Category not found." }, request, 404);
-    // Files hold their type by name, so they are counted rather than left to a foreign key.
-    const { count, error: useErr } = await serviceClient.from("file_versions").select("id", { count: "exact", head: true }).eq("document_type", category.name);
+    // Counted first for a plain answer; the foreign key refuses it too.
+    const { count, error: useErr } = await serviceClient.from("file_versions").select("id", { count: "exact", head: true }).eq("category_id", categoryId);
     if (useErr) return internalError(request, useErr, "category use");
     if ((count ?? 0) > 0) return jsonResponse({ error: "This category is in use. Switch it off instead." }, request, 409);
     const { error } = await serviceClient.from("document_categories").delete().eq("id", categoryId);
+    // A file was filed under it between the count and now.
+    if (error?.code === "23503") return jsonResponse({ error: "This category is in use. Switch it off instead." }, request, 409);
     if (error) return internalError(request, error, "category delete");
     await history({ action: "setting_deleted", targetKind: "document_category", targetId: categoryId, detail: { name: category.name } });
     return jsonResponse({ message: "Category deleted." }, request);

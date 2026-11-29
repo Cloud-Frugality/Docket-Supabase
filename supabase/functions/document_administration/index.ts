@@ -7,24 +7,24 @@ import { isUuid } from "../_shared/validation.ts";
 import { isPastTheEnd, selectAllRows } from "../_shared/paging.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { appToday } from "../_shared/app-date.ts";
-import { loadOrgLocale, switchedOffError } from "../_shared/organisation-locale.ts";
-import { clashOf, fileNameTaken, handleDeleteDocument, handlePurgeDocument, handleRestoreDocument, readCheckout, updateDocumentMetadata } from "../_shared/document-handlers.ts";
+import { loadOrgLocale } from "../_shared/organisation-locale.ts";
+import { readCheckout, updateDocumentMetadata } from "../_shared/document-handlers.ts";
 import { checkInRefusal, checkoutCutoff, checkoutMarks, checkOutRefusal, liveCheckout, parseCheckoutNote } from "../_shared/document-checkout.ts";
-import { clientDocumentConfig, engagementDocumentConfig, type RecordContext } from "../_shared/record-documents.ts";
-import { documentStoragePath } from "../_shared/documents.ts";
 import {
   batchSummary,
   columnValueArgs,
   isValueColumn,
   listArgs,
+  MAX_BATCH_ITEMS,
   MAX_COLUMN_VALUES,
   parseBatch,
   parseListFilters,
   parseSort,
-  type BatchAction,
   type ListScope,
 } from "../_shared/document-list.ts";
-import { binScope, peopleOptions, SAME_FILE_NAME, type DocumentRecord } from "../_shared/document-rules.ts";
+import { binScope, inspectionRefusal, peopleOptions } from "../_shared/document-rules.ts";
+import { MAX_JOB_BATCH_ITEMS, mayManageJob } from "../_shared/jobs.ts";
+import { cancelJob, listJobs, queueJob, readJob } from "../_shared/job-store.ts";
 import {
   APPROVAL_DECISIONS,
   APPROVAL_STATES,
@@ -33,14 +33,13 @@ import {
   MAX_DECISION_COMMENT,
   nextApprovalFor,
   outstandingApprovers,
-  placeHoldRefusal,
   retainUntil,
   submitRefusal,
   type ApprovalRight,
 } from "../_shared/file-approval.ts";
 import { loadRouting, type Routing } from "../_shared/approval-routing.ts";
 import { folderDeleteRefusal, parseFolderName } from "../_shared/document-folders.ts";
-import { disposalRefusal, disposalTeams, extensionRefusal, MAX_DISPOSAL_REASON } from "../_shared/document-disposal.ts";
+import { disposalTeams } from "../_shared/document-disposal.ts";
 import {
   accessSummary,
   LOCKED_SHARE,
@@ -52,7 +51,6 @@ import {
   parseShareExpiry,
   pathInReach,
   placeRefusal,
-  VIEW_ONLY,
   type AccessTarget,
 } from "../_shared/document-access.ts";
 import {
@@ -68,14 +66,36 @@ import {
   placesFor,
   registerFor,
   teamParam,
-  type Place,
 } from "../_shared/document-access-load.ts";
 import { logDocumentEvent } from "../_shared/document-events-log.ts";
 import { logAdminEvent } from "../_shared/admin-events.ts";
 import { addTemplateFolders } from "../_shared/folder-template-apply.ts";
-import { allowedDocumentTypes } from "../_shared/document-categories.ts";
 import { checkFormAnswers } from "../_shared/form-field-sets.ts";
-import { leaveRefusal, mayFileOnClient, mayFileOnEngagement, moveTargets, moveTeamRefusal, type Mover } from "../_shared/document-move.ts";
+import { moveTargets } from "../_shared/document-move.ts";
+import {
+  ENTITY,
+  folderOwner,
+  foldersOffRefusal,
+  handleCopyDocument,
+  handleDispose,
+  handleExtendRetention,
+  handleMoveDocument,
+  handleSubmit,
+  moverOf,
+  namedFile,
+  namedFolder,
+  namedPlace,
+  orgToday,
+  readRegisterRow,
+  REGISTER,
+  REGISTER_COLUMNS,
+  retentionReviewerRefusal,
+  runBatchItem,
+  viewOnlyRefusal,
+  type BatchResult,
+  type MutationContext,
+  type Row,
+} from "../_shared/document-actions.ts";
 
 /**
  * The Documents page and everything that happens to a stored file after it is
@@ -88,41 +108,14 @@ import { leaveRefusal, mayFileOnClient, mayFileOnEngagement, moveTargets, moveTe
  * the caller sees.
  */
 
-// The two records the register covers. Feature request files are product
-// feedback and stay out of it.
-const REGISTER: Record<string, {
-  table: string;
-  idColumn: string;
-  bucket: string;
-  record: DocumentRecord;
-  entityLabel: string;
-}> = {
-  engagement: {
-    table: "file_versions",
-    idColumn: "engagement_id",
-    bucket: "engagement-documents",
-    record: "engagement",
-    entityLabel: "engagement",
-  },
-  client: {
-    table: "file_versions",
-    idColumn: "client_id",
-    bucket: "client-documents",
-    record: "client",
-    entityLabel: "client",
-  },
-};
 
-const ENTITY = "Documents";
 const MAX_PAGE = 200;
 const DASHBOARD_ROWS = 8;
+// The most waiting files one read looks through for the ones that wait on the caller.
+const MAX_WAITING = 500;
 
-const REGISTER_COLUMNS =
-  "id, record, record_id, record_name, client_id, client_name, work_type, team_id, record_archived_at, file_name, content_type, size_bytes, uploaded_by, created_at, document_type, status, reference, effective_from, effective_to, note, family_id, version, version_count, is_latest, updated_at, updated_by, archived_at, archived_by, approval_state, submitted_by, submitted_at, decided_by, decided_for, decided_at, decision_comment, on_hold, retain_until, folder_id, custom, restricted, path, file_uploaded_by, access_by_admin, decided_for_group";
 
-type Row = Record<string, unknown>;
 
-const orgToday = async (serviceClient: ServiceClient) => appToday(new Date(), (await loadOrgLocale(serviceClient)).timeZone);
 
 /** Who is reading, worked out once per request. */
 interface Reader {
@@ -196,6 +189,9 @@ function toDocument(row: Row, names: Map<string, string>) {
     folderId: row.folder_id ?? null,
     custom: row.custom && typeof row.custom === "object" ? row.custom : {},
     restricted: row.restricted === true,
+    // Where its content check stands, and what a refusal found.
+    inspection: row.inspection ?? "passed",
+    inspectionReason: row.inspection_note ?? null,
   };
 }
 
@@ -253,14 +249,6 @@ async function standings(
   return out;
 }
 
-/** One file as the register has it, or null when there is none the caller sees. */
-async function readRegisterRow(serviceClient: ServiceClient, callerId: string, record: string, documentId: string) {
-  const { data, error } = await registerFor(serviceClient, callerId, REGISTER_COLUMNS)
-    .eq("record", record)
-    .eq("id", documentId)
-    .maybeSingle();
-  return { row: (data as Row | null) ?? null, error };
-}
 
 /** Where one file stands for the caller: only a waiting file has a standing. */
 async function standingOn(serviceClient: ServiceClient, callerId: string, row: Row): Promise<Standing | null> {
@@ -429,8 +417,6 @@ async function handleBinTree(reader: Reader, request: Request, uploader: string 
   }, request);
 }
 
-// A folder is on a client or an engagement, named by one of two columns.
-const folderOwner = (record: string) => (record === "client" ? "client_id" : "engagement_id");
 
 /** Every folder the caller sees on one client or engagement. The page nests them by parent. */
 async function handleFolders(reader: Reader, request: Request, params: URLSearchParams) {
@@ -489,14 +475,6 @@ async function handleAllFolders(reader: Reader, request: Request) {
   }, request);
 }
 
-/** Who is asking, for the rules on adding a file to a client or an engagement. */
-async function moverOf(serviceClient: ServiceClient, callerId: string, caller: CallerTeams): Promise<Mover> {
-  const [clientLevel, engagementLevel] = await Promise.all([
-    callerLevel(serviceClient, callerId, "Clients", "write"),
-    callerLevel(serviceClient, callerId, "Engagements", "write"),
-  ]);
-  return { callerId, clientLevel, engagementLevel, teamIds: caller.teamIds };
-}
 
 /** Every client and engagement the caller may move a file to: ones they can edit, in one team when asked. */
 async function handleMoveTargets(reader: Reader, request: Request, caller: CallerTeams) {
@@ -546,14 +524,29 @@ async function handleVersions(reader: Reader, request: Request, params: URLSearc
   return jsonResponse({ versions: rows.map((row) => toDocument(row, names)) }, request);
 }
 
+/**
+ * The waiting files the caller sees, whoever uploaded them (an approver need
+ * not own them), in the order they were sent. Who each waits on is worked out
+ * a file at a time, so at most MAX_WAITING are read; `capped` says more wait.
+ */
+async function waitingRows(reader: Reader, columns: string, newestFirst: boolean) {
+  const { data, error } = await reader.serviceClient
+    .rpc("waiting_documents", { p_user: reader.callerId, p_team: reader.teamId })
+    .select(columns)
+    .order("submitted_at", { ascending: !newestFirst })
+    .order("id")
+    .limit(MAX_WAITING + 1);
+  const rows = (data ?? []) as Row[];
+  return { data: rows.slice(0, MAX_WAITING), capped: rows.length > MAX_WAITING, error };
+}
+
 /** Home: what waits on the caller, what was added last, and how the files stand. */
 async function handleDashboard(reader: Reader, request: Request) {
   const { serviceClient, callerId } = reader;
   const { timeZone } = await loadOrgLocale(serviceClient);
   const args = listArgs(NO_FILTERS, scopeOf(reader, false, timeZone));
   const [waiting, recent, caller, counts] = await Promise.all([
-    // Every waiting file the caller sees, whoever uploaded it: an approver need not own it.
-    selectAllRows(() => serviceClient.rpc("waiting_documents", { p_user: callerId, p_team: reader.teamId }).select(REGISTER_COLUMNS).order("id")),
+    waitingRows(reader, REGISTER_COLUMNS, false),
     serviceClient.rpc("list_documents", { p_user: callerId, p_args: args, p_limit: DASHBOARD_ROWS }),
     callerTeams(serviceClient, callerId),
     serviceClient.rpc("document_state_counts", { p_user: callerId, p_args: args }),
@@ -563,15 +556,15 @@ async function handleDashboard(reader: Reader, request: Request) {
   const byState = ((counts.data as Row | null)?.byState ?? {}) as Record<string, number>;
 
   const standing = await standings(serviceClient, callerId, caller, waiting.data);
-  // Not the ones the caller has already approved and others still hold.
-  const mine = waiting.data
-    .filter((row) => waitsOn(standing.get(String(row.id))))
-    .sort((a, b) => String(a.submitted_at ?? "").localeCompare(String(b.submitted_at ?? "")));
+  // Not the ones the caller has already approved and others still hold. Oldest first, as read.
+  const mine = waiting.data.filter((row) => waitsOn(standing.get(String(row.id))));
   const recentRows = ((recent.data as Row | null)?.rows ?? []) as Row[];
   const names = await namesFor(serviceClient, [...mine, ...recentRows]);
   return jsonResponse({
     awaitingMe: mine.slice(0, 50).map((row) => toDocument(row, names)),
     awaitingMeCount: mine.length,
+    // More files wait than were looked through, so the count is at least this.
+    awaitingMeCapped: waiting.capped,
     recent: recentRows.map((row) => toDocument(row, names)),
     byState: Object.fromEntries(APPROVAL_STATES.map((state) => [state, Number(byState[state] ?? 0)])),
     onHold: Number((counts.data as Row | null)?.onHold ?? 0),
@@ -585,10 +578,10 @@ async function handleDashboard(reader: Reader, request: Request) {
  */
 async function handleWaitingCount(reader: Reader, request: Request, caller: CallerTeams) {
   const { serviceClient, callerId } = reader;
-  const waiting = await selectAllRows(() =>
-    serviceClient.rpc("waiting_documents", { p_user: callerId, p_team: reader.teamId })
-      .select("id, record, record_id, record_name, client_id, client_name, team_id, file_name, document_type, uploaded_by, submitted_by, submitted_at")
-      .order("id")
+  const waiting = await waitingRows(
+    reader,
+    "id, record, record_id, record_name, client_id, client_name, team_id, file_name, document_type, category_id, uploaded_by, submitted_by, submitted_at",
+    true,
   );
   if (waiting.error) return internalError(request, waiting.error, "waiting count");
   let standing;
@@ -597,13 +590,14 @@ async function handleWaitingCount(reader: Reader, request: Request, caller: Call
   } catch (routingError) {
     return internalError(request, routingError, "waiting count routing");
   }
-  const mine = waiting.data
-    .filter((row) => waitsOn(standing.get(String(row.id))))
-    .sort((a, b) => String(b.submitted_at ?? "").localeCompare(String(a.submitted_at ?? "")));
+  // Newest first, as read.
+  const mine = waiting.data.filter((row) => waitsOn(standing.get(String(row.id))));
   const newest = mine.slice(0, 5);
   const names = await buildDisplayNameMap(serviceClient, new Set(newest.map((r) => r.submitted_by).filter((id): id is string => typeof id === "string")));
   return jsonResponse({
     count: mine.length,
+    // More files wait than were looked through, so the count is at least this.
+    capped: waiting.capped,
     newest: newest.map((row) => ({
       documentId: row.id,
       record: row.record,
@@ -668,7 +662,7 @@ async function handleApproval(reader: Reader, request: Request, params: URLSearc
       decisionComment: row.decision_comment ?? null,
       // One member approved for a group that needed everyone.
       decidedForGroup: row.decided_for_group === true,
-      canSubmit: maySubmit && refusal === null,
+      canSubmit: maySubmit && refusal === null && inspectionRefusal(row.inspection, row.inspection_note) === null,
       canDecide: right?.ok === true,
       // Why the caller can't decide a waiting file, so the screen can say.
       decideReason: right && !right.ok ? right.reason : null,
@@ -709,6 +703,8 @@ async function handleUrl(reader: Reader, request: Request, params: URLSearchPara
     (readLevel >= LEVEL_ALL || row.file_uploaded_by === callerId || pathInReach(row.path, reader.reach) ||
       (await standingOn(serviceClient, callerId, row))?.right.ok === true);
   if (!row || !visible) return jsonResponse({ error: "Document not found." }, request, 404);
+  const unchecked = inspectionRefusal(row.inspection, row.inspection_note);
+  if (unchecked) return jsonResponse({ error: unchecked }, request, 409);
 
   const { data: stored, error: storedError } = await serviceClient.from(cfg.table).select("storage_path").eq("id", documentId).maybeSingle();
   if (storedError || !stored) return internalError(request, storedError, "read document path");
@@ -939,61 +935,6 @@ async function handleAccess(reader: Reader, request: Request, params: URLSearchP
 
 // ---------------------------------------------------------------- mutations
 
-interface MutationContext {
-  serviceClient: ServiceClient;
-  callerId: string;
-  request: Request;
-  payload: Record<string, unknown>;
-  caller: CallerTeams;
-  /** The caller's Documents read level. */
-  readLevel: number;
-}
-
-/** The file a mutation names, or the response that refuses it. */
-async function namedFile(ctx: MutationContext): Promise<{ row: Row; table: string } | Response> {
-  const record = typeof ctx.payload.record === "string" ? ctx.payload.record : "";
-  const documentId = typeof ctx.payload.documentId === "string" ? ctx.payload.documentId : "";
-  if (!(record in REGISTER) || !isUuid(documentId)) return jsonResponse({ error: "Invalid document." }, ctx.request, 400);
-  const { row, error } = await readRegisterRow(ctx.serviceClient, ctx.callerId, record, documentId);
-  if (error) return internalError(ctx.request, error, "read document");
-  // A file the caller doesn't see reads as not there.
-  if (!row) return jsonResponse({ error: "Document not found." }, ctx.request, 404);
-  return { row, table: REGISTER[record].table };
-}
-
-/** A file the caller may only view, as the response that refuses changing it; null when they may. */
-async function viewOnlyRefusal(ctx: MutationContext, row: Row): Promise<Response | null> {
-  try {
-    if (await fileCanEdit(ctx.serviceClient, ctx.callerId, String(row.record), String(row.family_id))) return null;
-  } catch (error) {
-    return internalError(ctx.request, error, "read document access");
-  }
-  return jsonResponse({ error: VIEW_ONLY }, ctx.request, 403);
-}
-
-/** A file whose client or engagement is on hold, as the response that refuses the change; null when neither is. */
-async function placeHeldRefusal(ctx: MutationContext, row: Row): Promise<Response | null> {
-  let refusal: string | null;
-  try {
-    refusal = placeHoldRefusal(await placeHold(ctx.serviceClient, String(row.record), String(row.record_id)));
-  } catch (error) {
-    return internalError(ctx.request, error, "read hold");
-  }
-  return refusal ? jsonResponse({ error: refusal }, ctx.request, 400) : null;
-}
-
-/** How the caller stands to a client, engagement or folder, or the response that refuses it. */
-async function namedPlace(ctx: MutationContext, kind: string, id: string, intent: "read" | "write"): Promise<Place | Response> {
-  let place: Place | null;
-  try {
-    place = await placeFor(ctx.serviceClient, ctx.callerId, kind, id);
-  } catch (error) {
-    return internalError(ctx.request, error, `read ${kind}`);
-  }
-  const refused = placeRefusal(place, intent, kind === "folder" ? "folder" : kind);
-  if (refused || !place) return jsonResponse({ error: refused?.error ?? "Not found." }, ctx.request, refused?.status ?? 404);
-  return place;
-}
 
 async function handleUpdate(ctx: MutationContext): Promise<Response> {
   const { serviceClient, callerId, request, payload } = ctx;
@@ -1012,44 +953,6 @@ async function handleUpdate(ctx: MutationContext): Promise<Response> {
   return updateDocumentMetadata({ serviceClient, callerId }, REGISTER[String(file.row.record)], request, file.row as any, payload.metadata, false, String(file.row.record_id));
 }
 
-/** Send a file for approval: its uploader, or someone who manages documents. */
-async function handleSubmit(ctx: MutationContext): Promise<Response> {
-  const { serviceClient, callerId, request } = ctx;
-  const file = await namedFile(ctx);
-  if (file instanceof Response) return file;
-  const { row, table } = file;
-  const viewOnly = await viewOnlyRefusal(ctx, row);
-  if (viewOnly) return viewOnly;
-  if (row.uploaded_by !== callerId && (await callerLevel(serviceClient, callerId, ENTITY, "write")) < LEVEL_ALL) {
-    return jsonResponse({ error: "Only the person who uploaded this file, or someone who can manage documents, can send it for approval." }, request, 403);
-  }
-  const refusal = submitRefusal({ approvalState: String(row.approval_state), archived: !!row.archived_at, isLatest: row.is_latest === true });
-  if (refusal) return jsonResponse({ error: refusal }, request, 400);
-
-  // A new round starts with nobody's approval.
-  const cleared = await serviceClient.from("document_approvals").delete().eq("record", String(row.record)).eq("document_id", String(row.id));
-  if (cleared.error) return internalError(request, cleared.error, "clear approvals");
-  // The state is checked again in the update, so two submits can't both land.
-  const { data, error } = await serviceClient
-    .from(table)
-    .update({
-      approval_state: "pending",
-      decided_for_group: false,
-      submitted_by: callerId,
-      submitted_at: new Date().toISOString(),
-      decided_by: null,
-      decided_for: null,
-      decided_at: null,
-      decision_comment: null,
-    })
-    .eq("id", row.id)
-    .in("approval_state", ["none", "sent_back"])
-    .select("id");
-  if (error) return internalError(request, error, "submit document");
-  if (!data?.length) return jsonResponse({ error: "This file's approval changed just now. Reload and try again." }, request, 409);
-  await logDocumentEvent(serviceClient, row, "submitted", callerId);
-  return jsonResponse({ message: "Sent for approval." }, request);
-}
 
 /**
  * Approve a waiting file or send it back. Where its group needs everyone, an
@@ -1072,6 +975,8 @@ async function handleDecide(ctx: MutationContext): Promise<Response> {
   if (file instanceof Response) return file;
   const { row, table } = file;
   if (row.approval_state !== "pending") return jsonResponse({ error: "This file is not waiting for approval." }, request, 400);
+  const unchecked = decision === "approved" ? inspectionRefusal(row.inspection, row.inspection_note) : null;
+  if (unchecked) return jsonResponse({ error: unchecked }, request, 409);
   const standing = await standingOn(serviceClient, callerId, row);
   if (!standing?.right.ok) {
     return jsonResponse({ error: standing && !standing.right.ok ? standing.right.reason : "You can't decide this file." }, request, 403);
@@ -1106,7 +1011,7 @@ async function handleDecide(ctx: MutationContext): Promise<Response> {
   let keptUntil: string | null = null;
   if (decision === "approved") {
     const { data: kept, error: keptError } = await serviceClient
-      .from("document_categories").select("retention_years").eq("name", String(row.document_type)).maybeSingle();
+      .from("document_categories").select("retention_years").eq("id", String(row.category_id)).maybeSingle();
     if (keptError) return internalError(request, keptError, "read retention");
     keptUntil = retainUntil(await orgToday(serviceClient), kept?.retention_years ? Number(kept.retention_years) : null);
   }
@@ -1266,88 +1171,6 @@ async function handleSetPlaceHold(ctx: MutationContext): Promise<Response> {
   return jsonResponse({ message: payload.on ? "On hold." : "Hold lifted." }, request);
 }
 
-// ---------------------------------------------------------------- end of retention
-
-/** A file past its retention is reviewed by whoever manages documents. Null to proceed. */
-async function retentionReviewerRefusal(ctx: MutationContext): Promise<Response | null> {
-  if ((await callerLevel(ctx.serviceClient, ctx.callerId, ENTITY, "delete")) >= LEVEL_ALL) return null;
-  return jsonResponse({ error: "Only someone who can manage documents can dispose of a file or extend its retention." }, ctx.request, 403);
-}
-
-/**
- * POST { record, documentId, reason }: destroy a file whose retention has run
- * out, every version with it, and keep a line saying so for good.
- */
-async function handleDispose(ctx: MutationContext): Promise<Response> {
-  const { serviceClient, callerId, request, payload } = ctx;
-  const refused = await retentionReviewerRefusal(ctx);
-  if (refused) return refused;
-  const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
-  if (!reason) return jsonResponse({ error: "Say why this file is being disposed of. The reason is kept on the disposal record." }, request, 400);
-  if (reason.length > MAX_DISPOSAL_REASON) {
-    return jsonResponse({ error: `The reason must be ${MAX_DISPOSAL_REASON} characters or fewer.` }, request, 400);
-  }
-  const file = await namedFile(ctx);
-  if (file instanceof Response) return file;
-  const { row, table } = file;
-  const viewOnly = await viewOnlyRefusal(ctx, row);
-  if (viewOnly) return viewOnly;
-  const placeHeld = await placeHeldRefusal(ctx, row);
-  if (placeHeld) return placeHeld;
-
-  const versions = await serviceClient.from(table).select("on_hold, retain_until").eq("file_id", row.family_id);
-  if (versions.error) return internalError(request, versions.error, "read document versions");
-  const kept = (v: Row) => ({ onHold: v.on_hold === true, retainUntil: typeof v.retain_until === "string" ? v.retain_until : null });
-  const refusal = disposalRefusal(
-    { ...kept(row), archived: !!row.archived_at, isLatest: row.is_latest === true },
-    ((versions.data ?? []) as Row[]).map(kept),
-    await orgToday(serviceClient),
-  );
-  if (refusal) return jsonResponse({ error: refusal }, request, 400);
-
-  const names = await buildDisplayNameMap(serviceClient, new Set([callerId]));
-  // The rows and the disposal line go together; the database still refuses a held or retained version.
-  const { data: paths, error } = await serviceClient.rpc("dispose_document_family", {
-    p_record: row.record,
-    p_family_id: row.family_id,
-    p_file_name: row.file_name,
-    p_document_type: row.document_type,
-    p_client_name: row.client_name,
-    p_record_name: row.record_name,
-    p_retained_until: row.retain_until,
-    p_reason: reason,
-    p_by: callerId,
-    p_by_name: names.get(callerId) ?? "Unknown",
-  });
-  if (error) return internalError(request, error, "dispose of document");
-  // A leftover object is invisible; the rows that pointed at it are gone.
-  const { error: storageError } = await serviceClient.storage.from(REGISTER[String(row.record)].bucket).remove((paths ?? []) as string[]);
-  if (storageError) console.error("dispose of document: stored file left behind", storageError.message);
-  await logDocumentEvent(serviceClient, row, "disposed", callerId, reason);
-  return jsonResponse({ message: "Document disposed of." }, request);
-}
-
-/** POST { record, documentId, retainUntil }: keep a file longer than its category said. */
-async function handleExtendRetention(ctx: MutationContext): Promise<Response> {
-  const { serviceClient, callerId, request, payload } = ctx;
-  const refused = await retentionReviewerRefusal(ctx);
-  if (refused) return refused;
-  const file = await namedFile(ctx);
-  if (file instanceof Response) return file;
-  const { row, table } = file;
-  const viewOnly = await viewOnlyRefusal(ctx, row);
-  if (viewOnly) return viewOnly;
-  const refusal = extensionRefusal(
-    { archived: !!row.archived_at, retainUntil: typeof row.retain_until === "string" ? row.retain_until : null },
-    payload.retainUntil,
-    await orgToday(serviceClient),
-  );
-  if (refusal) return jsonResponse({ error: refusal }, request, 400);
-  const { error } = await serviceClient.from(table).update({ retain_until: payload.retainUntil }).eq("id", row.id);
-  if (error) return internalError(request, error, "extend retention");
-  await logDocumentEvent(serviceClient, row, "retention_extended", callerId, `From ${row.retain_until} to ${payload.retainUntil}`);
-  return jsonResponse({ message: "Retention extended." }, request);
-}
 
 // ---------------------------------------------------------------- folders
 
@@ -1357,25 +1180,6 @@ async function folderKeeperRefusal(ctx: MutationContext): Promise<Response | nul
   return jsonResponse({ error: "Only someone who can change every document can keep folders." }, ctx.request, 403);
 }
 
-/** With folders switched off, the response that refuses a folder action; null when they are on. */
-async function foldersOffRefusal(ctx: MutationContext): Promise<Response | null> {
-  const off = switchedOffError(await loadOrgLocale(ctx.serviceClient), { client: false, engagement: false, folder: true });
-  return off ? jsonResponse({ error: off }, ctx.request, 400) : null;
-}
-
-/** The folder a mutation names, if the caller can edit it, or the response that refuses it. */
-async function namedFolder(ctx: MutationContext, id: unknown): Promise<Row | Response> {
-  const off = await foldersOffRefusal(ctx);
-  if (off) return off;
-  if (typeof id !== "string" || !isUuid(id)) return jsonResponse({ error: "Invalid folder." }, ctx.request, 400);
-  const place = await namedPlace(ctx, "folder", id, "write");
-  if (place instanceof Response) return place;
-  const { data, error } = await ctx.serviceClient
-    .from("document_folders").select("id, client_id, engagement_id, parent_id, name, team_id, custom").eq("id", id).maybeSingle();
-  if (error) return internalError(ctx.request, error, "read folder");
-  if (!data) return jsonResponse({ error: "Folder not found." }, ctx.request, 404);
-  return data as Row;
-}
 
 const SAME_NAME = "A folder of that name is already here.";
 const isDuplicate = (error: unknown) => (error as { code?: string } | null)?.code === "23505";
@@ -1478,307 +1282,6 @@ async function handleDeleteFolder(ctx: MutationContext): Promise<Response> {
   return jsonResponse({ message: "Folder deleted." }, request);
 }
 
-/** The client or engagement a file is moving to, if the caller may add to it. */
-async function fileableTarget(ctx: MutationContext, record: string, id: string): Promise<{ name: string; teamId: string } | Response> {
-  const { serviceClient, callerId, request } = ctx;
-  const [who, place] = await Promise.all([moverOf(serviceClient, callerId, ctx.caller), namedPlace(ctx, record, id, "read")]);
-  if (place instanceof Response) return place;
-  if (record === "client") {
-    const { data, error } = await serviceClient.from("clients").select("name, created_by, archived_at").eq("id", id).maybeSingle();
-    if (error) return internalError(request, error, "read client");
-    if (!data) return jsonResponse({ error: "Client not found." }, request, 404);
-    if (data.archived_at) return jsonResponse({ error: "That client is archived." }, request, 400);
-    if (!mayFileOnClient(who, { createdBy: typeof data.created_by === "string" ? data.created_by : null, canEdit: place.canEdit })) {
-      return jsonResponse({ error: "You cannot add files to that client." }, request, 403);
-    }
-    return { name: String(data.name), teamId: place.teamId };
-  }
-  const { data, error } = await serviceClient.from("engagements").select("name, team_id, archived_at, clients(archived_at)").eq("id", id).maybeSingle();
-  if (error) return internalError(request, error, "read engagement");
-  if (!data) return jsonResponse({ error: "Engagement not found." }, request, 404);
-  if (data.archived_at || (data.clients as Row | null)?.archived_at) return jsonResponse({ error: "That engagement is archived." }, request, 400);
-  if (!mayFileOnEngagement(who, { teamId: String(data.team_id), canEdit: place.canEdit })) {
-    return jsonResponse({ error: "You cannot add files to that engagement." }, request, 403);
-  }
-  return { name: String(data.name), teamId: place.teamId };
-}
-
-/**
- * POST { record, documentId, folderId | null, to?: { record, recordId } }:
- * move a file, every version with it. Without `to` it stays on its record and
- * only changes folder. With one it goes to another client or engagement the
- * caller may add to, and its approval starts again there.
- */
-async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
-  const { serviceClient, callerId, request, payload } = ctx;
-  const perm = await requirePermission(serviceClient, callerId, ENTITY, "write");
-  if (!perm.ok) return jsonResponse({ error: perm.error }, request, perm.status);
-  const file = await namedFile(ctx);
-  if (file instanceof Response) return file;
-  const { row } = file;
-  // A move takes every version, so the file has to be theirs: they uploaded its first version.
-  if (perm.level < LEVEL_ALL && row.file_uploaded_by !== callerId) {
-    return jsonResponse({ error: "You can only move files you uploaded." }, request, 403);
-  }
-  const fromRecord = String(row.record);
-  const to = payload.to && typeof payload.to === "object" ? payload.to as Row : null;
-  const toRecord = to ? String(to.record) : fromRecord;
-  const toId = to ? String(to.recordId) : String(row.record_id);
-  if (!(toRecord in REGISTER) || !isUuid(toId)) return jsonResponse({ error: "Invalid destination." }, request, 400);
-  const viewOnly = await viewOnlyRefusal(ctx, row);
-  if (viewOnly) return viewOnly;
-  // The name it goes by: its family's latest live version.
-  const { data: latest, error: latestError } = await serviceClient
-    .from("files").select("file_name").eq("id", row.family_id).is("archived_at", null).maybeSingle();
-  if (latestError) return internalError(request, latestError, "read document versions");
-  const nameTaken = async (folder: string | null) =>
-    !!latest && await fileNameTaken(serviceClient, REGISTER[toRecord], toId, folder, String(latest.file_name), String(row.family_id));
-
-  let folderId: string | null = null;
-  let folderName: string | null = null;
-  if (payload.folderId !== null && payload.folderId !== undefined) {
-    const folder = await namedFolder(ctx, payload.folderId);
-    if (folder instanceof Response) return folder;
-    if (folder[folderOwner(toRecord)] !== toId) {
-      return jsonResponse({ error: "That folder is not on the place the file is going to." }, request, 400);
-    }
-    folderId = String(folder.id);
-    folderName = String(folder.name);
-  }
-
-  try {
-    if (await nameTaken(folderId)) return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
-  } catch (nameError) {
-    return internalError(request, nameError, "check document name");
-  }
-
-  // Staying on its record, only the folder changes.
-  if (toRecord === fromRecord && toId === row.record_id) {
-    // Out of its folders, it sits on the record itself.
-    if (!folderId) {
-      const onRecord = await namedPlace(ctx, toRecord, toId, "write");
-      if (onRecord instanceof Response) return onRecord;
-    }
-    const { error } = await serviceClient.from("files").update({ folder_id: folderId }).eq("id", row.family_id);
-    // Another file took the name there between the check and now.
-    if (clashOf(error) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
-    if (error) return internalError(request, error, "move document");
-    await logDocumentEvent(serviceClient, row, "moved", callerId, folderName ? `To ${folderName}` : "Out of its folder");
-    return jsonResponse({ message: "Document moved." }, request);
-  }
-
-  const today = appToday(new Date(), (await loadOrgLocale(serviceClient)).timeZone);
-  // Every version goes with it, so every version is asked, not only the one named.
-  const held = await serviceClient.from(file.table).select("on_hold, retain_until").eq("file_id", row.family_id);
-  if (held.error) return internalError(request, held.error, "read document versions");
-  const stuck = leaveRefusal(
-    { archived: !!row.archived_at },
-    ((held.data ?? []) as Row[]).map((v) => ({ onHold: v.on_hold === true, retainUntil: typeof v.retain_until === "string" ? v.retain_until : null })),
-    today,
-  );
-  if (stuck) return jsonResponse({ error: stuck }, request, 400);
-  const placeHeld = await placeHeldRefusal(ctx, row);
-  if (placeHeld) return placeHeld;
-  const target = await fileableTarget(ctx, toRecord, toId);
-  if (target instanceof Response) return target;
-  const crossTeam = moveTeamRefusal(String(row.team_id), target.teamId, ctx.caller.globalAdmin);
-  if (crossTeam) return jsonResponse({ error: crossTeam }, request, 403);
-  let offered: readonly string[];
-  try {
-    offered = (await allowedDocumentTypes(serviceClient, toRecord as DocumentRecord, toId)).types;
-  } catch (typesError) {
-    return internalError(request, typesError, "read document categories");
-  }
-  if (!offered.includes(String(row.document_type))) {
-    return jsonResponse({ error: `${row.document_type} is not a category offered on ${target.name}. Change the file's category first, then move it.` }, request, 400);
-  }
-
-  // A client's files and an engagement's are kept in different buckets, so
-  // the stored versions go across first and come back if the rows don't follow.
-  const source = REGISTER[fromRecord];
-  const dest = REGISTER[toRecord];
-  const crossed: string[] = [];
-  const putBack = async () => {
-    for (const path of crossed) {
-      const { error } = await serviceClient.storage.from(dest.bucket).move(path, path, { destinationBucket: source.bucket });
-      if (error) console.error("move document: could not put back", path, error.message);
-    }
-  };
-  if (source.bucket !== dest.bucket) {
-    const versions = await serviceClient.from(source.table).select("storage_path").eq("file_id", row.family_id);
-    if (versions.error) return internalError(request, versions.error, "read document versions");
-    for (const version of (versions.data ?? []) as Row[]) {
-      const path = String(version.storage_path);
-      const { error } = await serviceClient.storage.from(source.bucket).move(path, path, { destinationBucket: dest.bucket });
-      if (error) {
-        await putBack();
-        return internalError(request, error, "move stored file");
-      }
-      crossed.push(path);
-    }
-  }
-  const { error } = await serviceClient.rpc("move_document_family", {
-    p_family: row.family_id,
-    p_from: fromRecord,
-    p_to: toRecord,
-    p_to_id: toId,
-    p_folder: folderId,
-  });
-  if (error) {
-    await putBack();
-    if (clashOf(error) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
-    return internalError(request, error, "move document");
-  }
-  await logDocumentEvent(
-    serviceClient,
-    { ...row, record: toRecord },
-    "moved",
-    callerId,
-    `From ${row.record_name} to ${target.name}${folderName ? `, ${folderName}` : ""}. Approval starts again.`,
-  );
-  return jsonResponse({ message: "Document moved." }, request);
-}
-
-/**
- * POST { record, documentId, folderId | null, to?: { record, recordId } }:
- * copy a file, leaving the original where it is. Only its latest version is
- * copied, as a new file of one version, to the same client or engagement or to
- * another the caller may add to. The copy starts as a new upload does: the
- * caller's, unapproved, not held, not retained and not locked.
- */
-async function handleCopyDocument(ctx: MutationContext): Promise<Response> {
-  const { serviceClient, callerId, request, payload } = ctx;
-  const file = await namedFile(ctx);
-  if (file instanceof Response) return file;
-  const fromRecord = String(file.row.record);
-  // The version that is copied: its family's latest live one.
-  let source: Row | null = file.row;
-  if (source.is_latest !== true) {
-    const { data, error } = await registerFor(serviceClient, callerId, REGISTER_COLUMNS)
-      .eq("record", fromRecord).eq("family_id", file.row.family_id).eq("is_latest", true).maybeSingle();
-    if (error) return internalError(request, error, "read document versions");
-    source = (data as Row | null) ?? null;
-  }
-  if (!source) return jsonResponse({ error: "A removed file can't be copied. Restore it first." }, request, 400);
-  // At Documents read Own, only a file the caller started or reaches, as with opening it.
-  if (ctx.readLevel < LEVEL_ALL && source.file_uploaded_by !== callerId) {
-    let reach: readonly string[];
-    try {
-      reach = await loadReach(serviceClient, callerId);
-    } catch (reachError) {
-      return internalError(request, reachError, "read document access");
-    }
-    if (!pathInReach(source.path, reach)) return jsonResponse({ error: "Document not found." }, request, 404);
-  }
-
-  const to = payload.to && typeof payload.to === "object" ? payload.to as Row : null;
-  const toRecord = to ? String(to.record) : fromRecord;
-  const toId = to ? String(to.recordId) : String(source.record_id);
-  if (!(toRecord in REGISTER) || !isUuid(toId)) return jsonResponse({ error: "Invalid destination." }, request, 400);
-  let folderId: string | null = null;
-  let folderName: string | null = null;
-  if (payload.folderId !== null && payload.folderId !== undefined) {
-    const folder = await namedFolder(ctx, payload.folderId);
-    if (folder instanceof Response) return folder;
-    if (folder[folderOwner(toRecord)] !== toId) {
-      return jsonResponse({ error: "That folder is not on the place the file is going to." }, request, 400);
-    }
-    folderId = String(folder.id);
-    folderName = String(folder.name);
-  }
-  // A copy is a new file there, so it needs what adding one needs.
-  const target = await fileableTarget(ctx, toRecord, toId);
-  if (target instanceof Response) return target;
-  const crossTeam = moveTeamRefusal(String(source.team_id), target.teamId, ctx.caller.globalAdmin);
-  if (crossTeam) return jsonResponse({ error: "A file can only be copied within its team." }, request, 403);
-  let offered: readonly string[];
-  try {
-    offered = (await allowedDocumentTypes(serviceClient, toRecord as DocumentRecord, toId)).types;
-  } catch (typesError) {
-    return internalError(request, typesError, "read document categories");
-  }
-  if (!offered.includes(String(source.document_type))) {
-    return jsonResponse({ error: `${source.document_type} is not a category offered on ${target.name}. Change the file's category first, then copy it.` }, request, 400);
-  }
-  const dest = REGISTER[toRecord];
-  try {
-    if (await fileNameTaken(serviceClient, dest, toId, folderId, String(source.file_name), null)) {
-      return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
-    }
-  } catch (nameError) {
-    return internalError(request, nameError, "check document name");
-  }
-
-  const { data: stored, error: storedError } = await serviceClient.from(file.table).select("storage_path").eq("id", source.id).maybeSingle();
-  if (storedError || !stored) return internalError(request, storedError, "read document path");
-  const path = documentStoragePath(toId, crypto.randomUUID(), String(source.file_name));
-  const { error: copyError } = await serviceClient.storage
-    .from(REGISTER[fromRecord].bucket)
-    .copy(String(stored.storage_path), path, { destinationBucket: dest.bucket });
-  if (copyError) return internalError(request, copyError, "copy stored file");
-  // Its status, approval, hold, retention and lock are left to start as a new upload's do.
-  const { data: inserted, error: insertError } = await serviceClient.rpc("insert_document", {
-    p_record: toRecord,
-    p_record_id: toId,
-    p_folder: folderId,
-    p_family: null,
-    p_row: {
-      file_name: source.file_name,
-      content_type: source.content_type,
-      size_bytes: source.size_bytes,
-      storage_path: path,
-      uploaded_by: callerId,
-      document_type: source.document_type,
-      reference: source.reference,
-      effective_from: source.effective_from,
-      effective_to: source.effective_to,
-      note: source.note,
-      custom: source.custom ?? {},
-    },
-  });
-  if (insertError || !inserted?.id) {
-    // Only the copy just made goes; the original is never touched.
-    await serviceClient.storage.from(dest.bucket).remove([path]);
-    if (clashOf(insertError) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
-    return internalError(request, insertError, "copy document");
-  }
-  const where = `${target.name}${folderName ? `, ${folderName}` : ""}`;
-  await logDocumentEvent(
-    serviceClient,
-    { record: toRecord, id: inserted.id, family_id: inserted.family_id, file_name: source.file_name },
-    "copied",
-    callerId,
-    `From ${source.record_name}`,
-  );
-  await logDocumentEvent(serviceClient, source, "copied", callerId, `To ${where}`);
-  return jsonResponse({ message: "Document copied.", id: inserted.id }, request);
-}
-
-/**
- * Removing, restoring and deleting for good belong to the file's record: the
- * same gate and the same handler its own function runs.
- */
-async function onRecord(ctx: MutationContext, run: typeof handleDeleteDocument): Promise<Response> {
-  const record = String(ctx.payload.record);
-  const perm = await requirePermission(ctx.serviceClient, ctx.callerId, record === "client" ? "Clients" : "Engagements", "read");
-  if (!perm.ok) return jsonResponse({ error: perm.error }, ctx.request, perm.status);
-  const recordCtx: RecordContext = { serviceClient: ctx.serviceClient, callerId: ctx.callerId, teams: ctx.caller, ownOnly: perm.level === LEVEL_OWN };
-  const cfg = record === "client" ? clientDocumentConfig(recordCtx) : engagementDocumentConfig(recordCtx);
-  return run(recordCtx, cfg, ctx.request, { documentId: ctx.payload.documentId });
-}
-
-// What each batch action runs for one file: the single action's own handler,
-// so a batch can't do anything one request couldn't.
-const BATCH_RUNS: Record<BatchAction, (ctx: MutationContext) => Promise<Response>> = {
-  remove: (ctx) => onRecord(ctx, handleDeleteDocument),
-  restore: (ctx) => onRecord(ctx, handleRestoreDocument),
-  purge: (ctx) => onRecord(ctx, handlePurgeDocument),
-  submit: handleSubmit,
-  dispose: handleDispose,
-  extend_retention: handleExtendRetention,
-  move: handleMoveDocument,
-  copy: handleCopyDocument,
-};
 
 /**
  * POST { do, items: [{ record, documentId }], ...what the single action takes }:
@@ -1786,25 +1289,35 @@ const BATCH_RUNS: Record<BatchAction, (ctx: MutationContext) => Promise<Response
  * as if it had been sent alone, and one that is refused doesn't stop the rest.
  */
 async function handleBatch(ctx: MutationContext): Promise<Response> {
-  const batch = parseBatch(ctx.payload);
+  const batch = parseBatch(ctx.payload, MAX_JOB_BATCH_ITEMS);
   if (!batch.ok) return jsonResponse({ error: batch.error }, ctx.request, 400);
-  const run = BATCH_RUNS[batch.action];
-  const results: ({ documentId: string; ok: true } | { documentId: string; ok: false; error: string })[] = [];
-  // One at a time, so two files of one name can't both pass the name check.
-  for (const item of batch.items) {
-    let response: Response;
-    try {
-      response = await run({ ...ctx, payload: { ...ctx.payload, ...item } });
-    } catch (error) {
-      response = internalError(ctx.request, error, `batch ${batch.action}`);
+  // Too many for one request: a job runs the same action on each file, as the caller, and the app follows its progress.
+  if (batch.items.length > MAX_BATCH_ITEMS) {
+    // What the whole action needs is asked now; each file is still checked when its turn comes.
+    const refused = batch.action === "dispose" || batch.action === "extend_retention"
+      ? await retentionReviewerRefusal(ctx)
+      : null;
+    if (refused) return refused;
+    if (batch.action === "move") {
+      const perm = await requirePermission(ctx.serviceClient, ctx.callerId, ENTITY, "write");
+      if (!perm.ok) return jsonResponse({ error: perm.error }, ctx.request, perm.status);
     }
-    if (response.ok) {
-      results.push({ documentId: item.documentId, ok: true });
-    } else {
-      const body = await response.json().catch(() => null);
-      results.push({ documentId: item.documentId, ok: false, error: typeof body?.error === "string" ? body.error : "An unexpected error occurred. Please try again." });
+    try {
+      const jobId = await queueJob(ctx.serviceClient, {
+        kind: "batch",
+        teamId: null,
+        createdBy: ctx.callerId,
+        payload: ctx.payload,
+        total: batch.items.length,
+      });
+      return jsonResponse({ jobId, message: "Working on it in the background." }, ctx.request);
+    } catch (error) {
+      return internalError(ctx.request, error, "queue batch");
     }
   }
+  const results: BatchResult[] = [];
+  // One at a time, so two files of one name can't both pass the name check.
+  for (const item of batch.items) results.push(await runBatchItem(ctx, batch.action, item));
   return jsonResponse(batchSummary(results), ctx.request);
 }
 
@@ -1896,6 +1409,8 @@ async function handleAddShare(ctx: MutationContext): Promise<Response> {
   // (its team admins and global admins always can), never a sharee passing it on.
   if (!item.canEdit) return jsonResponse({ error: "Only someone who can edit this can share it." }, request, 403);
   if (item.locked) return jsonResponse({ error: LOCKED_SHARE }, request, 400);
+  const unchecked = item.file ? inspectionRefusal(item.file.inspection, item.file.inspection_note) : null;
+  if (unchecked) return jsonResponse({ error: unchecked }, request, 409);
 
   const who = personId
     ? await serviceClient.from("profiles").select("id").eq("id", personId).eq("status", "active").maybeSingle()
@@ -2008,6 +1523,33 @@ async function handleApplyTemplate(ctx: MutationContext): Promise<Response> {
   }
 }
 
+/** GET ?action=jobs: the caller's background jobs of the last week. ?action=job&id= is one, with what came of it. */
+async function handleJobs(reader: Reader, request: Request, params: URLSearchParams, caller: CallerTeams, one: boolean) {
+  try {
+    if (!one) return jsonResponse({ jobs: await listJobs(reader.serviceClient, reader.callerId) }, request);
+    const id = params.get("id") ?? "";
+    const job = isUuid(id) ? await readJob(reader.serviceClient, id, reader.callerId, caller.globalAdmin) : null;
+    return job ? jsonResponse({ job }, request) : jsonResponse({ error: "Job not found." }, request, 404);
+  } catch (error) {
+    return internalError(request, error, "read jobs");
+  }
+}
+
+/** POST { id }: stop a background job. For whoever started it, or a global admin. What it has already done stays done. */
+async function handleCancelJob(ctx: MutationContext): Promise<Response> {
+  const { serviceClient, callerId, request, payload } = ctx;
+  if (!isUuid(payload.id)) return jsonResponse({ error: "Invalid job." }, request, 400);
+  const { data: job, error } = await serviceClient.from("jobs").select("created_by").eq("id", payload.id).maybeSingle();
+  if (error) return internalError(request, error, "read job");
+  if (!job || !mayManageJob(job.created_by, callerId, ctx.caller.globalAdmin)) return jsonResponse({ error: "Job not found." }, request, 404);
+  try {
+    if (!(await cancelJob(serviceClient, payload.id))) return jsonResponse({ error: "This job has already finished." }, request, 400);
+  } catch (cancelError) {
+    return internalError(request, cancelError, "cancel job");
+  }
+  return jsonResponse({ message: "Job cancelled." }, request);
+}
+
 // Each action and its handler. Every one checks its own grant, because they
 // differ: details need Documents write, a decision needs the approval right.
 const MUTATIONS: Record<string, (ctx: MutationContext) => Promise<Response>> = {
@@ -2026,6 +1568,7 @@ const MUTATIONS: Record<string, (ctx: MutationContext) => Promise<Response>> = {
   move_document: handleMoveDocument,
   copy_document: handleCopyDocument,
   batch: handleBatch,
+  cancel_job: handleCancelJob,
   set_access: handleSetAccess,
   add_share: handleAddShare,
   remove_share: handleRemoveShare,
@@ -2091,6 +1634,7 @@ Deno.serve((request) =>
       if (action === "history") return handleHistory(reader, request, params);
       if (action === "access") return handleAccess(reader, request, params, caller);
       if (action === "disposals") return handleDisposals(serviceClient, request, params, callerId, caller);
+      if (action === "jobs" || action === "job") return handleJobs(reader, request, params, caller, action === "job");
       return jsonResponse({ error: `Unknown action: ${action}` }, request, 400);
     }
 

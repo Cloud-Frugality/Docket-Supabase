@@ -14,6 +14,8 @@ Each function is one domain. `GET` routes on a `?action=` query param (none = th
 | `engagement_administration` | Engagements, their administrators and their files |
 | `document_administration` | The Documents page: every engagement and client file |
 | `bug_administration`, `feature_request_administration` | In-app defect log and feature requests |
+| `bin_sweep` | The nightly clean-up. Called by the database only |
+| `job_worker` | Works off background jobs. Called by the database only |
 | `preference_administration` | View preferences that follow the user |
 
 ## Function secrets
@@ -22,11 +24,11 @@ Set in the Supabase dashboard (not the frontend `.env`):
 
 - `SUPABASE_URL`, `SUPABASE_SECRET_KEY` (or `SUPABASE_SERVICE_ROLE_KEY`), `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`)
 - `ALLOWED_ORIGINS`: comma-separated browser origins
-- `CRON_SECRET`: lets the database's nightly job call `bin_sweep`. Any long random value.
+- `CRON_SECRET`: lets the database's scheduled jobs call `bin_sweep` and `job_worker`. Any long random value.
 
 ## The nightly recycle bin job
 
-`bin_sweep` deletes for good what has been in the recycle bin longer than the organisation keeps it, then clears uploads that were never filed (stored objects older than a day that no file row names, up to 500 a night, oldest first). The database calls it every night (`cron.schedule('recycle-bin-sweep', ...)`, 01:15 UTC). It has no signed-in caller, so it is the one function deployed with `--no-verify-jwt`, and it lets in only a call carrying `CRON_SECRET` in the `x-cron-secret` header.
+`bin_sweep` deletes for good what has been in the recycle bin longer than the organisation keeps it (500 at a time for about 40 seconds; a very full bin is finished over a few nights), then clears uploads that were never filed (stored objects older than a day that no file row names, up to 500 a night, oldest first), lapsed check-outs, and the history that is only kept so long: `opened` lines older than the organisation's `opened_events_keep_months`, sync log lines older than 90 days and rate-limit buckets left for a day. The database calls it every night (`cron.schedule('recycle-bin-sweep', ...)`, 01:15 UTC). It has no signed-in caller, so it is deployed with `--no-verify-jwt`, and it lets in only a call carrying `CRON_SECRET` in the `x-cron-secret` header.
 
 Set once per project, in the SQL editor, never in a migration:
 
@@ -36,6 +38,20 @@ select vault.create_secret('<the same value as CRON_SECRET>', 'cron_secret');
 ```
 
 Deploy with `SUPABASE_PROJECT_REF=<ref> node scripts/deploy-fn.mjs bin_sweep --no-verify-jwt`. To see how the runs went: `select * from cron.job_run_details order by start_time desc limit 5;` and `select status_code, content from net._http_response order by created desc limit 5;`.
+
+## The background job worker
+
+`job_worker` works off the `jobs` table: deleting a client with more than 500 file versions, a batch over more than 200 files, and the content checks on a bulk upload. The database calls it every minute, and only while a job is queued or running (`cron.schedule('job-worker', '* * * * *', ...)`, set up by the `jobs` migration). Each run claims the oldest waiting job, works on it in chunks for about 40 seconds and leaves the rest to the next minute.
+
+Like `bin_sweep` it has no signed-in caller: it uses the same `CRON_SECRET` function secret and the same two Vault secrets (`project_url`, `cron_secret`), so a project where the nightly job already runs needs nothing more than the deploy. Deploy with `SUPABASE_PROJECT_REF=<ref> node scripts/deploy-fn.mjs job_worker --no-verify-jwt`. Deployed any other way the gateway refuses the database's call, and jobs stay queued.
+
+To see what is waiting or went wrong: `select id, kind, state, progress_done, progress_total, attempts, error, updated_at from public.jobs order by created_at desc limit 10;`. A job is safe to queue again by hand (`update public.jobs set state = 'queued', attempts = 0 where id = '...'`): it carries on from its saved progress.
+
+## Uploading many files, and big ones
+
+- **Many files**: `document_upload_urls` then `register_documents` (on `client_administration` and `engagement_administration`), up to 100 files a request. The files are filed at once and checked afterwards by a job; until then they read `inspection: "pending"` and can't be opened.
+- **Files over 6 MB**: the app should send them with Supabase Storage's own resumable (TUS) endpoint, `https://<ref>.supabase.co/storage/v1/upload/resumable`, in 6 MB chunks, and smaller files with the plain signed upload as now. Nothing on the server changes for this: the buckets stay private with no storage policies, and the token `document_upload_url` already returns is what authorises the upload. Storage accepts that token on the resumable endpoint's signed route (`/storage/v1/upload/resumable/sign`, the token in an `x-signature` header, `bucketName` and `objectName` in the upload metadata). The token lasts two hours, so an upload paused for longer asks for a new URL and starts again. This has not been tried against this project: prove it with one real upload to the test project before the app relies on it. If it does not hold, the other way is an insert policy on `storage.objects` for signed-in people, which would let the app write to the buckets with its own token; that is a change to the rule that the app never touches storage directly, and the owner's to make.
+- The bucket's size limit (the organisation's `upload_max_mb`, 50 MB at most) holds whichever way a file is sent.
 
 ## Migrations
 

@@ -1,25 +1,25 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.111.0";
 import { getEnvVars } from "../_shared/env.ts";
-import { appToday } from "../_shared/app-date.ts";
-import { loadOrgLocale } from "../_shared/organisation-locale.ts";
-import { sweepBin, sweepCheckouts, sweepOrphans } from "../_shared/bin-sweep.ts";
+import { sweepBin, sweepCheckouts, sweepOrphans, TRIM_BATCH, trimHistory } from "../_shared/bin-sweep.ts";
 import { cronAuthorized } from "../_shared/cron-auth.ts";
+import { WORK_BUDGET_MS } from "../_shared/jobs.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 
-// The most passes in one run, so a very full bin is worked off over a few
-// nights rather than holding one request open.
-const MAX_PASSES = 20;
-// Unfiled uploads go a few batches a night, for the same reason.
+// Unfiled uploads go a few batches a night, so one run never holds a request open.
 const MAX_ORPHAN_PASSES = 5;
+// The same for the history trim: a backlog is worked off over a few nights.
+const MAX_TRIM_PASSES = 10;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 /**
  * The nightly clean-up, called by the database's scheduler and by nobody
- * else: the recycle bin, then uploads that were never filed, then lapsed check-outs. There is no signed-in caller, so it is let in by a shared
- * secret (CRON_SECRET) instead of a user's token, and deployed without the
- * gateway's JWT check for the same reason. It takes no input.
+ * else: the recycle bin, then uploads that were never filed, lapsed
+ * check-outs, and the history that is only kept so long. There is no
+ * signed-in caller, so it is let in by a shared secret (CRON_SECRET) instead
+ * of a user's token, and deployed without the gateway's JWT check for the
+ * same reason. It takes no input.
  */
 Deno.serve(async (request) => {
   if (request.method !== "POST") return json({ error: "Method not allowed." }, 405);
@@ -32,10 +32,11 @@ Deno.serve(async (request) => {
   const serviceClient = createClient(env.supabaseUrl, env.secretKey, {
     auth: { autoRefreshToken: false, persistSession: false },
   }) as ServiceClient;
-  const today = appToday(new Date(), (await loadOrgLocale(serviceClient)).timeZone);
+  // The bin is emptied a batch at a time for about 40 seconds; a very full one is finished over a few nights.
+  const deadline = Date.now() + WORK_BUDGET_MS;
   let deleted = 0;
-  for (let pass = 0; pass < MAX_PASSES; pass++) {
-    const count = await sweepBin(serviceClient, today);
+  while (Date.now() < deadline) {
+    const count = await sweepBin(serviceClient);
     if (count === 0) break;
     deleted += count;
   }
@@ -50,5 +51,15 @@ Deno.serve(async (request) => {
   console.log("unfiled upload sweep removed", unfiled);
   const checkouts = await sweepCheckouts(serviceClient, new Date());
   console.log("lapsed check-outs cleared", checkouts);
-  return json({ deleted, unfiled, checkouts });
+  const trimmed = { opened: 0, syncLog: 0, rateLimits: 0 };
+  for (let pass = 0; pass < MAX_TRIM_PASSES; pass++) {
+    const went = await trimHistory(serviceClient);
+    trimmed.opened += went.opened;
+    trimmed.syncLog += went.syncLog;
+    trimmed.rateLimits += went.rateLimits;
+    // A short batch means that was the last of it.
+    if (went.opened < TRIM_BATCH && went.syncLog < TRIM_BATCH) break;
+  }
+  console.log("history trimmed", JSON.stringify(trimmed));
+  return json({ deleted, unfiled, checkouts, trimmed });
 });

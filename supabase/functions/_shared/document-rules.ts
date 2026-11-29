@@ -32,9 +32,34 @@ export function parseBinDays(raw: unknown): { ok: true; days: number | null } | 
   return { ok: true, days };
 }
 
-/** The moment before which a removed file has been in the bin too long. */
-export function binCutoff(now: Date, days: number): string {
-  return new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+/** Where a version's content check stands. A bulk upload is filed pending and checked afterwards. */
+export const INSPECTIONS = ["passed", "pending", "refused"] as const;
+
+/**
+ * Why a version can't be opened, copied, shared or approved yet: it is still
+ * being checked, or the check refused it (`note` says what it found). Null
+ * once it has passed. It can still be removed either way.
+ */
+export function inspectionRefusal(inspection: unknown, note: unknown): string | null {
+  if (inspection === "pending") return "This file is still being checked. Try again in a moment.";
+  if (inspection === "refused") return typeof note === "string" && note ? `This file was refused: ${note}` : "This file was refused.";
+  return null;
+}
+
+/** The most files one bulk upload request names. */
+export const MAX_BULK_FILES = 100;
+
+/** How long a file's "opened" lines are kept, in months. */
+export const MAX_OPENED_MONTHS = 120;
+
+/** How long "opened" history lines are kept, as sent: whole months, or null to keep them for good. */
+export function parseOpenedMonths(raw: unknown): { ok: true; months: number | null } | { ok: false; error: string } {
+  if (raw === null || raw === "") return { ok: true, months: null };
+  const months = Number(raw);
+  if (!Number.isInteger(months) || months < 1 || months > MAX_OPENED_MONTHS) {
+    return { ok: false, error: `History of who opened a file is kept for a whole number of months from 1 to ${MAX_OPENED_MONTHS}.` };
+  }
+  return { ok: true, months };
 }
 
 /** People as filter options, by name. One with no name left reads as Unknown. */
@@ -57,6 +82,8 @@ export interface AllowedTypes {
   binding: readonly string[];
   /** The fields each type asks for, by type name. Absent means none. */
   fields?: Record<string, CategoryField[]>;
+  /** Each category's id, by its name: a file is kept by the id. A feature request's types have none. */
+  ids?: Record<string, string>;
 }
 
 /** Draft while being worked on, Final once settled, Signed once executed.

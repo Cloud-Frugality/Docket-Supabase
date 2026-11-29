@@ -14,7 +14,17 @@ import { storedUploadRules, type UploadRules } from "./upload-rules.ts";
 import { inspectFile, parseChecksOff } from "./file-inspection.ts";
 import { buildDisplayNameMap } from "./display-names.ts";
 import { callerLevel, LEVEL_ALL, LEVEL_OWN, requirePermission } from "./permissions.ts";
-import { fileNameClash, legacyMetadata, parseDocumentMetadata, removalRefusal, SAME_FILE_NAME, type DocumentRecord } from "./document-rules.ts";
+import {
+  fileNameClash,
+  inspectionRefusal,
+  legacyMetadata,
+  MAX_BULK_FILES,
+  parseDocumentMetadata,
+  removalRefusal,
+  SAME_FILE_NAME,
+  type AllowedTypes,
+  type DocumentRecord,
+} from "./document-rules.ts";
 import { placeHoldRefusal, retentionRefusal } from "./file-approval.ts";
 import { allowedDocumentTypes } from "./document-categories.ts";
 import { appToday } from "./app-date.ts";
@@ -25,6 +35,7 @@ import { VIEW_ONLY } from "./document-access.ts";
 import { selectAllRows } from "./paging.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
 import { checkOutRefusal, liveCheckout, type Checkout } from "./document-checkout.ts";
+import { queueJob } from "./job-store.ts";
 
 export interface DocumentAccessDenial {
   error: string;
@@ -60,7 +71,7 @@ const DOCUMENT_COLUMNS =
   "id, file_name, content_type, size_bytes, storage_path, uploaded_by, created_at, document_type, status, reference, effective_from, effective_to, note, family_id, version, archived_at";
 // Client and engagement files are approved, held and retained; a feature
 // request's attachments are not.
-const APPROVAL_COLUMNS = ", approval_state, on_hold, retain_until, folder_id, restricted, custom";
+const APPROVAL_COLUMNS = ", approval_state, on_hold, retain_until, folder_id, restricted, custom, inspection, inspection_note";
 const columnsFor = (cfg: Pick<DocumentEntityConfig, "record">) =>
   cfg.record === "feature_request" ? DOCUMENT_COLUMNS : DOCUMENT_COLUMNS + APPROVAL_COLUMNS;
 // The register has every column the list needs but the storage path.
@@ -298,6 +309,9 @@ export async function handleListDocuments(
           note: row.note ?? null,
           custom: row.custom && typeof row.custom === "object" ? row.custom : {},
           restricted: row.restricted === true,
+          // Where its content check stands, and what a refusal found.
+          inspection: row.inspection ?? "passed",
+          inspectionReason: row.inspection_note ?? null,
           familyId: row.family_id,
           version: Number(row.version ?? 1),
           archivedAtUtc: row.archived_at,
@@ -345,6 +359,9 @@ export async function handleDocumentUrl(
     if (ownError) return internalError(request, ownError, `read ${cfg.entityLabel} document`);
     if (!count) return jsonResponse({ error: "Document not found." }, request, 404);
   }
+
+  const unchecked = inspectionRefusal(doc.inspection, doc.inspection_note);
+  if (unchecked) return jsonResponse({ error: unchecked }, request, 409);
 
   const { data: signed, error: signError } = await ctx.serviceClient
     .storage
@@ -406,15 +423,25 @@ export async function handleDocumentUploadUrl(
   return jsonResponse({ path, token: signed.token }, request);
 }
 
+/** What a bulk filing reads once for all its files: the upload rules and the
+ *  record's categories. It has also asked whether the caller may add to the record. */
+interface BulkFiling {
+  rules: UploadRules & { checksOff: string[] };
+  allowed: AllowedTypes;
+}
+
 /** POST { entityId, path, fileName, contentType, sizeBytes, metadata,
  *  versionOf? }: after the browser's upload, check the object landed and write
  *  the row. `versionOf` names any version of a file on the same record; the
- *  upload becomes its next version. */
+ *  upload becomes its next version. With `bulk` it is one file of many: it is
+ *  filed without being opened, as still to be checked, and the worker checks
+ *  it afterwards. */
 export async function handleRegisterDocument(
   ctx: DocumentHandlerContext,
   cfg: DocumentEntityConfig,
   request: Request,
   payload: Record<string, unknown>,
+  bulk: BulkFiling | null = null,
 ): Promise<Response> {
   const { serviceClient, callerId } = ctx;
   const entityId = typeof payload.entityId === "string" ? payload.entityId.trim() : "";
@@ -436,7 +463,7 @@ export async function handleRegisterDocument(
     return jsonResponse({ error: "Invalid versionOf." }, request, 400);
   }
 
-  const rules = await uploadRules(serviceClient);
+  const rules = bulk?.rules ?? await uploadRules(serviceClient);
   const invalid = validateDocument({ fileName, contentType, sizeBytes: claimedSize }, rules);
   if (invalid) return jsonResponse({ error: invalid }, request, 400);
 
@@ -444,13 +471,16 @@ export async function handleRegisterDocument(
   const metadata = payload.metadata === undefined
     ? { ok: true as const, value: legacyMetadata() }
     : parseDocumentMetadata(
-      await allowedDocumentTypes(serviceClient, cfg.record, entityId),
+      bulk?.allowed ?? await allowedDocumentTypes(serviceClient, cfg.record, entityId),
       payload.metadata && typeof payload.metadata === "object" ? payload.metadata as Record<string, unknown> : {},
     );
   if (!metadata.ok) return jsonResponse({ error: metadata.error }, request, 400);
 
-  const denied = await cfg.checkAccess(entityId, "write");
-  if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
+  // A bulk filing has asked this once already, for the record all its files go to.
+  if (!bulk) {
+    const denied = await cfg.checkAccess(entityId, "write");
+    if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
+  }
 
   // A path that is already a file's is that file, not a new upload. Refused here,
   // before any of the clean-ups below could delete what it holds.
@@ -546,14 +576,16 @@ export async function handleRegisterDocument(
   }
   // What actually arrived is opened and checked before it is filed: it has to
   // be the kind its name says, with nothing in it that runs. The organisation
-  // can switch each check off.
-  const { data: stored, error: readError } = await serviceClient.storage.from(cfg.bucket).download(path);
-  if (readError || !stored) return internalError(request, readError, `read ${cfg.entityLabel} document`);
-  const refusal = await inspectFile(new Uint8Array(await stored.arrayBuffer()), fileName, rules.checksOff);
-  if (refusal) {
-    await serviceClient.storage.from(cfg.bucket).remove([path]);
-    console.warn("upload refused on inspection", cfg.record, entityId, callerId, refusal);
-    return jsonResponse({ error: refusal }, request, 400);
+  // can switch each check off. One of a bulk filing is checked afterwards.
+  if (!bulk) {
+    const { data: stored, error: readError } = await serviceClient.storage.from(cfg.bucket).download(path);
+    if (readError || !stored) return internalError(request, readError, `read ${cfg.entityLabel} document`);
+    const refusal = await inspectFile(new Uint8Array(await stored.arrayBuffer()), fileName, rules.checksOff);
+    if (refusal) {
+      await serviceClient.storage.from(cfg.bucket).remove([path]);
+      console.warn("upload refused on inspection", cfg.record, entityId, callerId, refusal);
+      return jsonResponse({ error: refusal }, request, 400);
+    }
   }
 
   const storedSize = Number(
@@ -588,7 +620,7 @@ export async function handleRegisterDocument(
       p_record_id: entityId,
       p_folder: folderId,
       p_family: family?.familyId ?? null,
-      p_row: { ...version, custom: m.custom },
+      p_row: { ...version, custom: m.custom, ...(bulk ? { inspection: "pending" } : {}) },
     });
 
   if (insertError || !inserted?.id) {
@@ -600,6 +632,10 @@ export async function handleRegisterDocument(
     // the second rather than numbering both the same.
     if (clashOf(insertError) === "version") {
       return jsonResponse({ error: "Someone else added a version of this file just now. Try again." }, request, 409);
+    }
+    // Its category was renamed or deleted between the check and now.
+    if (String((insertError as { message?: string } | null)?.message ?? "").includes("Unknown document category")) {
+      return jsonResponse({ error: "That document category no longer exists. Choose another and try again." }, request, 400);
     }
     return internalError(request, insertError, `${cfg.entityLabel} document insert`);
   }
@@ -618,6 +654,115 @@ export async function handleRegisterDocument(
   }
 
   return jsonResponse({ message: "Document attached.", id: inserted.id }, request);
+}
+
+/** The files a bulk request names, or the response that refuses the request. */
+function bulkFiles(request: Request, payload: Record<string, unknown>): Record<string, unknown>[] | Response {
+  const files = Array.isArray(payload.files) ? payload.files : [];
+  if (files.length === 0) return jsonResponse({ error: "Name at least one file." }, request, 400);
+  if (files.length > MAX_BULK_FILES) {
+    return jsonResponse({ error: `That is too many files at once. Send ${MAX_BULK_FILES} or fewer.` }, request, 400);
+  }
+  return files.map((f) => (f && typeof f === "object" ? f as Record<string, unknown> : {}));
+}
+
+/**
+ * POST { entityId, files: [{ fileName, contentType, sizeBytes }] }: signed
+ * upload URLs for up to 100 files at once, each checked as a single one is.
+ * A file that is refused doesn't stop the rest.
+ */
+export async function handleDocumentUploadUrls(
+  ctx: DocumentHandlerContext,
+  cfg: DocumentEntityConfig,
+  request: Request,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  const entityId = typeof payload.entityId === "string" ? payload.entityId.trim() : "";
+  if (!isUuid(entityId)) return jsonResponse({ error: "Invalid entityId." }, request, 400);
+  const files = bulkFiles(request, payload);
+  if (files instanceof Response) return files;
+  const denied = await cfg.checkAccess(entityId, "write");
+  if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
+  const rules = await uploadRules(ctx.serviceClient);
+
+  const uploads = await Promise.all(files.map(async (file) => {
+    const fileName = typeof file.fileName === "string" ? file.fileName.trim() : "";
+    const contentType = typeof file.contentType === "string" ? file.contentType.trim() : "";
+    const invalid = validateDocument({ fileName, contentType, sizeBytes: Number(file.sizeBytes ?? 0) }, rules);
+    if (invalid) return { fileName, ok: false as const, error: invalid };
+    const path = documentStoragePath(entityId, crypto.randomUUID(), fileName);
+    const { data: signed, error } = await ctx.serviceClient.storage.from(cfg.bucket).createSignedUploadUrl(path);
+    if (error || !signed?.token) {
+      console.error(`sign ${cfg.entityLabel} document upload:`, error?.message ?? error);
+      return { fileName, ok: false as const, error: "An unexpected error occurred. Please try again." };
+    }
+    return { fileName, ok: true as const, path, token: signed.token };
+  }));
+  const done = uploads.filter((u) => u.ok).length;
+  return jsonResponse({ uploads, done, failed: uploads.length - done }, request);
+}
+
+/**
+ * POST { entityId, files: [{ path, fileName, contentType, sizeBytes, metadata,
+ * folderId?, versionOf? }] }: file up to 100 uploads in one request. Each goes
+ * through the single register's checks, except that it is not opened here: it
+ * is filed as still to be checked and a job checks them all afterwards. A file
+ * that is refused doesn't stop the rest.
+ */
+export async function handleRegisterDocuments(
+  ctx: DocumentHandlerContext,
+  cfg: DocumentEntityConfig,
+  request: Request,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  const { serviceClient, callerId } = ctx;
+  const entityId = typeof payload.entityId === "string" ? payload.entityId.trim() : "";
+  if (!isUuid(entityId)) return jsonResponse({ error: "Invalid entityId." }, request, 400);
+  const files = bulkFiles(request, payload);
+  if (files instanceof Response) return files;
+  const denied = await cfg.checkAccess(entityId, "write");
+  if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
+  const bulk: BulkFiling = {
+    rules: await uploadRules(serviceClient),
+    allowed: await allowedDocumentTypes(serviceClient, cfg.record, entityId),
+  };
+
+  const results: ({ path: string; ok: true; id: string } | { path: string; ok: false; error: string })[] = [];
+  // One at a time, so two files of one name can't both pass the name check.
+  for (const file of files) {
+    const path = typeof file.path === "string" ? file.path.trim() : "";
+    let response: Response;
+    try {
+      response = await handleRegisterDocument(ctx, cfg, request, { ...file, entityId }, bulk);
+    } catch (error) {
+      response = internalError(request, error, `bulk ${cfg.entityLabel} document`);
+    }
+    const body = await response.json().catch(() => null);
+    results.push(response.ok && typeof body?.id === "string"
+      ? { path, ok: true, id: body.id }
+      : { path, ok: false, error: typeof body?.error === "string" ? body.error : "An unexpected error occurred. Please try again." });
+  }
+
+  // The files are filed; now their contents are checked, in the background.
+  const filed = results.filter((r) => r.ok).map((r) => (r as { id: string }).id);
+  let jobId: string | null = null;
+  if (filed.length > 0) {
+    const { data: place } = await serviceClient
+      .from(cfg.record === "client" ? "clients" : "engagements").select("name, team_id").eq("id", entityId).maybeSingle();
+    try {
+      jobId = await queueJob(serviceClient, {
+        kind: "inspect_uploads",
+        teamId: typeof place?.team_id === "string" ? place.team_id : null,
+        createdBy: callerId,
+        payload: { record: cfg.record, name: place?.name ?? null, versionIds: filed },
+        total: filed.length,
+      });
+    } catch (queueError) {
+      // They stay marked as still to be checked, which nobody can open: say so rather than pretend.
+      return internalError(request, queueError, "queue upload checks");
+    }
+  }
+  return jsonResponse({ results, done: filed.length, failed: results.length - filed.length, jobId }, request);
 }
 
 /**
@@ -655,11 +800,9 @@ export async function updateDocumentMetadata(
   /** The client or engagement the file is on. */
   entityId: string,
 ): Promise<Response> {
-  const parsed = parseDocumentMetadata(
-    // The type it already has stays allowed, even if its category is now off.
-    await allowedDocumentTypes(ctx.serviceClient, cfg.record, entityId, String(doc.document_type ?? "")),
-    rawMetadata && typeof rawMetadata === "object" ? rawMetadata as Record<string, unknown> : {},
-  );
+  // The type it already has stays allowed, even if its category is now off.
+  const allowed = await allowedDocumentTypes(ctx.serviceClient, cfg.record, entityId, String(doc.document_type ?? ""));
+  const parsed = parseDocumentMetadata(allowed, rawMetadata && typeof rawMetadata === "object" ? rawMetadata as Record<string, unknown> : {});
   if (!parsed.ok) return jsonResponse({ error: parsed.error }, request, 400);
   if (doc.archived_at) return jsonResponse({ error: "Restore this document before changing it." }, request, 400);
   if (doc.approval_state === "pending") {
@@ -677,13 +820,13 @@ export async function updateDocumentMetadata(
   const { error } = await ctx.serviceClient
     .from(cfg.table)
     .update({
-      document_type: m.documentType,
+      // A client's or engagement's file keeps its category by id; a feature request's type is a word.
+      ...(cfg.record === "feature_request" ? { document_type: m.documentType } : { category_id: allowed.ids?.[m.documentType], custom: m.custom }),
       status: m.status,
       reference: m.reference,
       effective_from: m.effectiveFrom,
       effective_to: m.effectiveTo,
       note: m.note,
-      ...(cfg.record === "feature_request" ? {} : { custom: m.custom }),
       updated_at: new Date().toISOString(),
       updated_by: ctx.callerId,
     })
