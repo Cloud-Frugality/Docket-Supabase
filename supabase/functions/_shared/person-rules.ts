@@ -53,6 +53,21 @@ export function normalizePersonDetails(
   return { value };
 }
 
+/**
+ * Whether a save changes somebody else's approval delegate. A delegate decides
+ * approvals in that person's place, so naming one for another person needs the
+ * account grant, as signing authority does. Anyone may change their own, and
+ * sending back the delegate a person already has changes nothing.
+ */
+export function changesOthersDelegate(input: {
+  callerId: string;
+  personId: string | null;
+  current: string | null;
+  next: string | null;
+}): boolean {
+  return input.personId !== input.callerId && input.next !== input.current;
+}
+
 /** Signing authority, for the keys in the payload. Only someone with Users &
  *  Access Roles write sends these. No signing means no limit. */
 export function normalizeSigning(

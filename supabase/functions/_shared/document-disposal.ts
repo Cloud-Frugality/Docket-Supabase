@@ -31,6 +31,15 @@ export function disposalRefusal(
   return null;
 }
 
+/**
+ * Whose disposal lines the caller reads: null for every line (a global admin),
+ * else only their teams'. A line with no team is from before teams were kept
+ * on the record, and is a global admin's alone.
+ */
+export function disposalTeams(caller: { globalAdmin: boolean; teamIds: readonly string[] }): readonly string[] | null {
+  return caller.globalAdmin ? null : caller.teamIds;
+}
+
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Why a file's retention can't be moved to this day, or null when it can. */

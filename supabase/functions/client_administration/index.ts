@@ -1,6 +1,6 @@
 import { internalError, jsonResponse } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
-import { RATE_LIMIT_RESPONSE, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { RATE_LIMIT_RESPONSE, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { isCountryCode, isDisplayName, isUuid, MAX_NAME, overMaxLength } from "../_shared/validation.ts";
@@ -21,6 +21,7 @@ import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.
 import { appToday } from "../_shared/app-date.ts";
 import { applyFolderTemplate } from "../_shared/folder-template-apply.ts";
 import { retentionRefusal } from "../_shared/file-approval.ts";
+import { logAdminEvent } from "../_shared/admin-events.ts";
 import {
   type DocumentEntityConfig,
   handleDeleteDocument,
@@ -318,6 +319,16 @@ async function handleUpdateClient(
   return jsonResponse({ message: "Client updated." }, request);
 }
 
+/** Clears stored files whose rows have gone. One left behind is seen by nobody, so a failure is logged, not raised. */
+async function removeStored(serviceClient: ServiceClient, bucket: string, paths: string[]): Promise<void> {
+  const CHUNK = 500;
+  for (let i = 0; i < paths.length; i += CHUNK) {
+    const chunk = paths.slice(i, i + CHUNK);
+    const { error } = await serviceClient.storage.from(bucket).remove(chunk);
+    if (error) console.error(`delete client: ${chunk.length} stored files left behind in ${bucket}`, error.message);
+  }
+}
+
 // Deleting outright is for global admins only; everyone else archives. Its
 // engagements and every file under it go with it.
 async function handleDeleteClient(
@@ -332,22 +343,28 @@ async function handleDeleteClient(
     return jsonResponse({ error: "Invalid clientId." }, request, 400);
   }
 
-  // The rows cascade with the client but the storage objects don't.
-  const { data: documents } = await ctx.serviceClient
-    .from("client_documents")
-    .select("storage_path, on_hold, retain_until")
-    .eq("client_id", clientId);
-  const { data: engagementRows } = await ctx.serviceClient.from("engagements").select("id").eq("client_id", clientId);
-  const engagementIds = (engagementRows ?? []).map((e) => String(e.id));
-  const { data: engagementDocuments } = engagementIds.length
-    ? await ctx.serviceClient.from("engagement_documents").select("storage_path, on_hold, retain_until").in("engagement_id", engagementIds)
-    : { data: [] as Array<{ storage_path: string; on_hold: boolean; retain_until: string | null }> };
+  const { data: client, error: clientError } = await ctx.serviceClient.from("clients").select("name, team_id").eq("id", clientId).maybeSingle();
+  if (clientError) return internalError(request, clientError, "read client");
+  if (!client) return jsonResponse({ error: "Client not found." }, request, 404);
+
+  // The rows cascade with the client but the storage objects don't. Paged,
+  // because an unranged read stops at 1,000 and the rest would be left in storage.
+  const FILE_COLUMNS = "storage_path, on_hold, retain_until";
+  const documents = await selectAllRows(() =>
+    ctx.serviceClient.from("client_documents").select(FILE_COLUMNS).eq("client_id", clientId).order("id")
+  );
+  const engagementRows = await selectAllRows(() => ctx.serviceClient.from("engagements").select("id").eq("client_id", clientId).order("id"));
+  const engagementDocuments = await selectForIds(engagementRows.data.map((e) => String(e.id)), (chunk) =>
+    ctx.serviceClient.from("engagement_documents").select(FILE_COLUMNS).in("engagement_id", chunk).order("id")
+  );
+  const readError = documents.error ?? engagementRows.error ?? engagementDocuments.error;
+  if (readError) return internalError(request, readError, "read client files");
 
   // A held or retained file keeps its client: the database would refuse the
   // delete anyway, so say why first.
   const today = appToday(new Date(), (await loadOrgLocale(ctx.serviceClient)).timeZone);
-  const kept = [...(documents ?? []), ...(engagementDocuments ?? [])]
-    .filter((d) => retentionRefusal({ onHold: d.on_hold === true, retainUntil: d.retain_until ?? null }, today)).length;
+  const kept = [...documents.data, ...engagementDocuments.data]
+    .filter((d) => retentionRefusal({ onHold: d.on_hold === true, retainUntil: typeof d.retain_until === "string" ? d.retain_until : null }, today)).length;
   if (kept > 0) {
     return jsonResponse({
       error: `${kept} of this client's ${kept === 1 ? "files is" : "files are"} on hold or still retained, so it can't be deleted. Archive it instead.`,
@@ -358,10 +375,16 @@ async function handleDeleteClient(
   if (error) {
     return internalError(request, error);
   }
-  const paths = (documents ?? []).map((d) => String(d.storage_path));
-  if (paths.length > 0) await ctx.serviceClient.storage.from("client-documents").remove(paths);
-  const engagementPaths = (engagementDocuments ?? []).map((d) => String(d.storage_path));
-  if (engagementPaths.length > 0) await ctx.serviceClient.storage.from("engagement-documents").remove(engagementPaths);
+  await removeStored(ctx.serviceClient, "client-documents", documents.data.map((d) => String(d.storage_path)));
+  await removeStored(ctx.serviceClient, "engagement-documents", engagementDocuments.data.map((d) => String(d.storage_path)));
+  await logAdminEvent(ctx.serviceClient, {
+    actor: ctx.callerId,
+    action: "client_deleted",
+    targetKind: "client",
+    targetId: clientId,
+    teamId: typeof client.team_id === "string" ? client.team_id : null,
+    detail: { name: client.name, files: documents.data.length + engagementDocuments.data.length },
+  });
 
   return jsonResponse({ message: "Client deleted." }, request);
 }
@@ -387,7 +410,8 @@ async function handleSaveEntity(
 }
 
 // Client documents, through the shared handlers. Read needs Clients read and
-// a client the caller sees; write needs Clients write and Can edit on it. At
+// a client the caller sees (the list and links also need Documents read, and
+// follow its Own); write needs Clients write and Can edit on it. At
 // Own the client must be one the caller created, checked here because a
 // delete names only the document.
 function clientDocumentConfig(ctx: ClientContext): DocumentEntityConfig {
@@ -485,6 +509,9 @@ Deno.serve((request) =>
       return handleListDocuments(ctx, clientDocumentConfig(ctx), request, url.searchParams.get("clientId") ?? "");
     }
     if (action === "document_url") {
+      if (!(await takeDownloadToken(serviceClient, callerId))) {
+        return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
+      }
       return handleDocumentUrl(ctx, clientDocumentConfig(ctx), request, url.searchParams.get("documentId") ?? "");
     }
     // One client's legal entities; at Own, a client the caller created.

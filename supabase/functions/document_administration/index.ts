@@ -2,9 +2,9 @@ import { withAuthorizedCaller } from "../_shared/serve.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { internalError, jsonResponse } from "../_shared/http.ts";
 import { callerLevel, callerTeams, LEVEL_ALL, LEVEL_OWN, requirePermission, type CallerTeams } from "../_shared/permissions.ts";
-import { RATE_LIMIT_RESPONSE, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { RATE_LIMIT_RESPONSE, takeDownloadToken, takeHeavyReadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { isUuid } from "../_shared/validation.ts";
-import { selectAllRows } from "../_shared/paging.ts";
+import { isPastTheEnd, selectAllRows } from "../_shared/paging.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { appToday } from "../_shared/app-date.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
@@ -23,12 +23,13 @@ import {
 } from "../_shared/file-approval.ts";
 import { loadRouting, type Routing } from "../_shared/approval-routing.ts";
 import { folderDeleteRefusal, parseFolderName } from "../_shared/document-folders.ts";
-import { disposalRefusal, extensionRefusal, MAX_DISPOSAL_REASON } from "../_shared/document-disposal.ts";
+import { disposalRefusal, disposalTeams, extensionRefusal, MAX_DISPOSAL_REASON } from "../_shared/document-disposal.ts";
 import {
   accessSummary,
   LOCKED_SHARE,
   mayManageAccess,
   mayRemoveShare,
+  ownWriteRefusal,
   parseAccessPeople,
   parseAccessTarget,
   parseShareExpiry,
@@ -54,6 +55,7 @@ import {
   type Place,
 } from "../_shared/document-access-load.ts";
 import { logDocumentEvent } from "../_shared/document-events-log.ts";
+import { logAdminEvent } from "../_shared/admin-events.ts";
 import { addTemplateFolders } from "../_shared/folder-template-apply.ts";
 import { allowedDocumentTypes } from "../_shared/document-categories.ts";
 import { leaveRefusal, mayFileOnClient, mayFileOnEngagement, moveTargets, moveTeamRefusal, type Mover } from "../_shared/document-move.ts";
@@ -325,17 +327,20 @@ async function handleList(reader: Reader, request: Request, params: URLSearchPar
     return jsonResponse({ documents: [], total: 0 }, request);
   }
 
-  const { data, error, count } = await applyFilters(
-    registerFor(serviceClient, reader.callerId, REGISTER_COLUMNS, { count: "exact" }),
-    params,
-    reader,
-    await orgToday(serviceClient),
-    removed,
-  )
+  const today = await orgToday(serviceClient);
+  const matching = (options: Record<string, unknown>) =>
+    applyFilters(registerFor(serviceClient, reader.callerId, REGISTER_COLUMNS, options), params, reader, today, removed);
+  const { data, error, count } = await matching({ count: "exact" })
     // The bin reads newest removed first.
     .order(removed ? "archived_at" : "created_at", { ascending: false })
     .order("id")
     .range(offset, offset + limit - 1);
+  // A page that starts past the last file is an empty page, with the real total.
+  if (isPastTheEnd(error)) {
+    const { count: total, error: countError } = await matching({ count: "exact", head: true });
+    if (countError) return internalError(request, countError, "document register count");
+    return jsonResponse({ documents: [], total: total ?? 0 }, request);
+  }
   if (error) return internalError(request, error, "document register");
 
   const rows = (data ?? []) as Row[];
@@ -722,19 +727,35 @@ async function handleHistory(reader: Reader, request: Request, params: URLSearch
   }, request);
 }
 
-/** The disposal record: every file destroyed at the end of its retention, newest first. */
-async function handleDisposals(serviceClient: ServiceClient, request: Request, params: URLSearchParams, callerId: string) {
+/**
+ * The disposal record: the files destroyed at the end of their retention,
+ * newest first. A team's lines are for its own people; global admins read
+ * every line, the ones from before a team was kept included.
+ */
+async function handleDisposals(serviceClient: ServiceClient, request: Request, params: URLSearchParams, callerId: string, caller: CallerTeams) {
   if ((await callerLevel(serviceClient, callerId, ENTITY, "delete")) < LEVEL_ALL) {
     return jsonResponse({ error: "Only someone who can manage documents can read the disposal record." }, request, 403);
   }
   const offset = Math.max(0, Number.parseInt(params.get("offset") ?? "0", 10) || 0);
   const limit = Math.min(MAX_PAGE, Math.max(1, Number.parseInt(params.get("limit") ?? "24", 10) || 24));
-  let q = serviceClient
-    .from("document_disposals")
-    .select("id, record, file_name, document_type, client_name, record_name, versions, retained_until, reason, disposed_by_name, disposed_at", { count: "exact" });
+  const teams = disposalTeams(caller);
+  if (teams !== null && teams.length === 0) return jsonResponse({ disposals: [], total: 0 }, request);
   const search = (params.get("search") ?? "").replace(/[,()"'\\*%:]/g, " ").trim().slice(0, 100);
-  if (search) q = q.or(`file_name.ilike.*${search}*,client_name.ilike.*${search}*,record_name.ilike.*${search}*`);
-  const { data, error, count } = await q.order("disposed_at", { ascending: false }).order("id").range(offset, offset + limit - 1);
+  const matching = (options: Record<string, unknown>) => {
+    let q = serviceClient
+      .from("document_disposals")
+      .select("id, record, file_name, document_type, client_name, record_name, versions, retained_until, reason, disposed_by_name, disposed_at", options);
+    if (teams !== null) q = q.in("team_id", teams);
+    if (search) q = q.or(`file_name.ilike.*${search}*,client_name.ilike.*${search}*,record_name.ilike.*${search}*`);
+    return q;
+  };
+  const { data, error, count } = await matching({ count: "exact" }).order("disposed_at", { ascending: false }).order("id").range(offset, offset + limit - 1);
+  // A page that starts past the last line is an empty page, with the real total.
+  if (isPastTheEnd(error)) {
+    const { count: total, error: countError } = await matching({ count: "exact", head: true });
+    if (countError) return internalError(request, countError, "disposal record count");
+    return jsonResponse({ disposals: [], total: total ?? 0 }, request);
+  }
   if (error) return internalError(request, error, "disposal record");
   return jsonResponse({
     disposals: ((data ?? []) as Row[]).map((d) => ({
@@ -842,7 +863,10 @@ async function handleAccess(reader: Reader, request: Request, params: URLSearchP
   const teamNames = new Map(((teams.data ?? []) as Row[]).map((t) => [String(t.id), String(t.name)]));
   const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name);
   const now = Date.now();
-  const mayManage = mayManageAccess({
+  // At Documents write Own, only for a file the caller uploaded.
+  const admin = caller.globalAdmin || caller.adminTeamIds.includes(item.teamId);
+  const ownOnly = ownWriteRefusal(writeLevel, target.kind, item.uploadedByCaller, admin) !== null;
+  const mayManage = !ownOnly && mayManageAccess({
     globalAdmin: caller.globalAdmin,
     adminTeamIds: caller.adminTeamIds,
     teamId: item.teamId,
@@ -882,7 +906,7 @@ async function handleAccess(reader: Reader, request: Request, params: URLSearchP
       })),
       // Locking it and choosing who is added.
       canEdit: mayManage,
-      canShare: writeLevel > 0 && !item.locked && item.canEdit,
+      canShare: writeLevel > 0 && !ownOnly && !item.locked && item.canEdit,
     },
   }, request);
 }
@@ -1245,8 +1269,8 @@ async function handleRenameFolder(ctx: MutationContext): Promise<Response> {
   return jsonResponse({ message: "Folder renamed." }, request);
 }
 
-/** POST { folderId }: only an empty folder goes. Removed files don't count;
- *  they fall back to the record. */
+/** POST { folderId }: only an empty folder goes. A removed file still counts,
+ *  so it comes back into its folder and under the folder's lock. */
 async function handleDeleteFolder(ctx: MutationContext): Promise<Response> {
   const { serviceClient, request, payload } = ctx;
   const refused = await folderKeeperRefusal(ctx);
@@ -1254,12 +1278,14 @@ async function handleDeleteFolder(ctx: MutationContext): Promise<Response> {
   const folder = await namedFolder(ctx, payload.folderId);
   if (folder instanceof Response) return folder;
   const table = REGISTER[folder.client_id ? "client" : "engagement"].table;
-  const [folders, files] = await Promise.all([
+  const [folders, files, removed] = await Promise.all([
     serviceClient.from("document_folders").select("id", { count: "exact", head: true }).eq("parent_id", folder.id),
     serviceClient.from(table).select("id", { count: "exact", head: true }).eq("folder_id", folder.id).is("archived_at", null),
+    serviceClient.from(table).select("id", { count: "exact", head: true }).eq("folder_id", folder.id).not("archived_at", "is", null),
   ]);
-  if (folders.error ?? files.error) return internalError(request, folders.error ?? files.error, "read folder contents");
-  const refusal = folderDeleteRefusal({ folders: folders.count ?? 0, files: files.count ?? 0 });
+  const failed = folders.error ?? files.error ?? removed.error;
+  if (failed) return internalError(request, failed, "read folder contents");
+  const refusal = folderDeleteRefusal({ folders: folders.count ?? 0, files: files.count ?? 0, removedFiles: removed.count ?? 0 });
   if (refusal) return jsonResponse({ error: refusal }, request, 400);
   const { error } = await serviceClient.from("document_folders").delete().eq("id", folder.id);
   if (error) return internalError(request, error, "delete folder");
@@ -1425,7 +1451,8 @@ async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
 /**
  * POST { kind, id, record?, restricted, people: [{ personId, canEdit }] }:
  * lock an item or not, and replace who is added to it. For global admins and
- * the item's team admins; a file's uploader may do it for their own file.
+ * the item's team admins; a file's uploader may do it for their own file. At
+ * Documents write Own, only for a file the caller uploaded.
  */
 async function handleSetAccess(ctx: MutationContext): Promise<Response> {
   const { serviceClient, callerId, request, payload } = ctx;
@@ -1447,6 +1474,8 @@ async function handleSetAccess(ctx: MutationContext): Promise<Response> {
   if (!allowed) {
     return jsonResponse({ error: "Only the team's admins or a global admin can lock this or choose who is added. A file's uploader can for their own file, until an admin has." }, request, 403);
   }
+  const ownOnly = ownWriteRefusal(writeLevel, target.kind, item.uploadedByCaller, ctx.caller.globalAdmin || ctx.caller.adminTeamIds.includes(item.teamId));
+  if (ownOnly) return jsonResponse({ error: ownOnly }, request, 403);
 
   const ids = people.map((p) => p.personId);
   if (ids.length > 0) {
@@ -1465,6 +1494,16 @@ async function handleSetAccess(ctx: MutationContext): Promise<Response> {
   });
   if (error) return internalError(request, error, "save access");
   if (item.file) await logDocumentEvent(serviceClient, item.file, "access_changed", callerId, accessSummary(payload.restricted, ids.length));
+  else {
+    await logAdminEvent(serviceClient, {
+      actor: callerId,
+      action: "access_set",
+      targetKind: target.kind,
+      targetId: target.id,
+      teamId: item.teamId,
+      detail: { restricted: payload.restricted, people },
+    });
+  }
   return jsonResponse({ message: "Access saved." }, request);
 }
 
@@ -1472,7 +1511,8 @@ async function handleSetAccess(ctx: MutationContext): Promise<Response> {
  * POST { kind, id, record?, personId | teamId, expiresAt? }: share an item,
  * view only, until a day in the future or until taken back. Sharing with
  * someone it is already shared with changes the end date. A locked item, or
- * anything inside one, can't be shared.
+ * anything inside one, can't be shared. Never with a team the caller is in,
+ * and at Documents write Own only a file the caller uploaded.
  */
 async function handleAddShare(ctx: MutationContext): Promise<Response> {
   const { serviceClient, callerId, request, payload } = ctx;
@@ -1484,11 +1524,14 @@ async function handleAddShare(ctx: MutationContext): Promise<Response> {
   if (personId === callerId) return jsonResponse({ error: "You can't share an item with yourself." }, request, 400);
   const expiry = parseShareExpiry(payload.expiresAt, new Date());
   if (!expiry.ok) return jsonResponse({ error: expiry.error }, request, 400);
-  if ((await callerLevel(serviceClient, callerId, ENTITY, "write")) === 0) {
+  const writeLevel = await callerLevel(serviceClient, callerId, ENTITY, "write");
+  if (writeLevel === 0) {
     return jsonResponse({ error: "You don't have permission to share documents." }, request, 403);
   }
   const item = await accessItem(serviceClient, callerId, request, target);
   if (item instanceof Response) return item;
+  const ownOnly = ownWriteRefusal(writeLevel, target.kind, item.uploadedByCaller, ctx.caller.globalAdmin || ctx.caller.adminTeamIds.includes(item.teamId));
+  if (ownOnly) return jsonResponse({ error: ownOnly }, request, 403);
   // Sharing, or changing a share's end, is for those who can edit the item
   // (its team admins and global admins always can), never a sharee passing it on.
   if (!item.canEdit) return jsonResponse({ error: "Only someone who can edit this can share it." }, request, 403);
@@ -1514,6 +1557,15 @@ async function handleAddShare(ctx: MutationContext): Promise<Response> {
     const name = personId ? ((await buildDisplayNameMap(serviceClient, new Set([personId]))).get(personId) ?? "Unknown") : String(who.data.name);
     await logDocumentEvent(serviceClient, item.file, "access_changed", callerId,
       `Shared with ${name}${expiry.expiresAt ? ` until ${expiry.expiresAt.slice(0, 10)}` : ""}`);
+  } else {
+    await logAdminEvent(serviceClient, {
+      actor: callerId,
+      action: "share_added",
+      targetKind: target.kind,
+      targetId: target.id,
+      teamId: item.teamId,
+      detail: { personId, sharedWithTeamId: teamId, expiresAt: expiry.expiresAt },
+    });
   }
   return jsonResponse({ message: "Shared.", shareId: saved.id }, request);
 }
@@ -1523,13 +1575,15 @@ async function handleRemoveShare(ctx: MutationContext): Promise<Response> {
   const { serviceClient, callerId, request, payload } = ctx;
   if (!isUuid(payload.shareId)) return jsonResponse({ error: "Invalid share." }, request, 400);
   const { data: share, error } = await serviceClient
-    .from("document_shares").select("id, client_id, engagement_id, folder_id, family_id, shared_by").eq("id", payload.shareId).maybeSingle();
+    .from("document_shares").select("id, client_id, engagement_id, folder_id, family_id, profile_id, team_id, expires_at, shared_by").eq("id", payload.shareId).maybeSingle();
   if (error) return internalError(request, error, "read share");
   if (!share) return jsonResponse({ error: "Share not found." }, request, 404);
 
   // The item's team, and for a file a version to write its history against.
   let teamId: string | null = null;
   let file: Row | null = null;
+  const kind = share.client_id ? "client" : share.engagement_id ? "engagement" : "folder";
+  const placeId = String(share.client_id ?? share.engagement_id ?? share.folder_id);
   if (typeof share.family_id === "string") {
     const { data, error: fileError } = await serviceClient
       .from("document_register").select("id, record, family_id, file_name, team_id").eq("family_id", share.family_id).eq("is_latest", true).limit(1).maybeSingle();
@@ -1537,8 +1591,7 @@ async function handleRemoveShare(ctx: MutationContext): Promise<Response> {
     file = (data as Row | null) ?? null;
     teamId = typeof file?.team_id === "string" ? file.team_id : null;
   } else {
-    const kind = share.client_id ? "client" : share.engagement_id ? "engagement" : "folder";
-    const place = await placeFor(serviceClient, callerId, kind, String(share.client_id ?? share.engagement_id ?? share.folder_id));
+    const place = await placeFor(serviceClient, callerId, kind, placeId);
     teamId = place?.teamId ?? null;
   }
   const allowed = mayRemoveShare({
@@ -1552,6 +1605,16 @@ async function handleRemoveShare(ctx: MutationContext): Promise<Response> {
   const { error: deleteError } = await serviceClient.from("document_shares").delete().eq("id", share.id);
   if (deleteError) return internalError(request, deleteError, "remove share");
   if (file) await logDocumentEvent(serviceClient, file, "access_changed", callerId, "A share was taken back");
+  else if (typeof share.family_id !== "string") {
+    await logAdminEvent(serviceClient, {
+      actor: callerId,
+      action: "share_removed",
+      targetKind: kind,
+      targetId: placeId,
+      teamId,
+      detail: { personId: share.profile_id ?? null, sharedWithTeamId: share.team_id ?? null, expiresAt: share.expires_at ?? null },
+    });
+  }
   return jsonResponse({ message: "Share removed." }, request);
 }
 
@@ -1624,6 +1687,13 @@ Deno.serve((request) =>
         teamId,
       };
       const action = params.get("action") ?? "list";
+      // The costly reads take a token from the caller's read buckets.
+      const heavy = action === "facets" || action === "dashboard" || action === "all_folders" ||
+        (action === "list" && (params.get("search") ?? "").trim() !== "");
+      const within = action === "document_url"
+        ? await takeDownloadToken(serviceClient, callerId)
+        : !heavy || await takeHeavyReadToken(serviceClient, callerId);
+      if (!within) return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
       if (action === "move_targets") return handleMoveTargets(reader, request, caller);
       if (action === "list" && params.get("removed") === "true") {
         const scope = binScope(perm.level, await callerLevel(serviceClient, callerId, ENTITY, "delete"), callerId);
@@ -1645,7 +1715,7 @@ Deno.serve((request) =>
       if (action === "document_url") return handleUrl(reader, request, params, perm.level);
       if (action === "history") return handleHistory(reader, request, params);
       if (action === "access") return handleAccess(reader, request, params, caller);
-      if (action === "disposals") return handleDisposals(serviceClient, request, params, callerId);
+      if (action === "disposals") return handleDisposals(serviceClient, request, params, callerId, caller);
       return jsonResponse({ error: `Unknown action: ${action}` }, request, 400);
     }
 

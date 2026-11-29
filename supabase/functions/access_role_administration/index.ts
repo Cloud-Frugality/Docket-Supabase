@@ -10,6 +10,7 @@ import {
 import { MAX_NAME, isUuid, overMaxLength } from "../_shared/validation.ts";
 import { requirePermission } from "../_shared/permissions.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
+import { changedKeys, logAdminEvent } from "../_shared/admin-events.ts";
 
 // The RBAC vocabulary lives in _shared/vocabularies.ts, kept in step with
 // the Windows app.
@@ -108,6 +109,13 @@ async function roleIsLastAdministration(serviceClient: ServiceClient, roleId: st
     return true;
   }
   return (typeof data === "number" ? data : 0) < 1;
+}
+
+type PermissionRows = Array<{ entity: string; read_level: number; write_level: number; delete_level: number }>;
+
+/** A permission matrix as the history keeps it: each entity's read, write and delete levels. */
+function levelsByEntity(rows: PermissionRows): Record<string, string> {
+  return Object.fromEntries(rows.map((r) => [r.entity, `${r.read_level}${r.write_level}${r.delete_level}`]));
 }
 
 /** The permission rows a role holds now. */
@@ -283,6 +291,13 @@ Deno.serve((request) =>
       const { error: permErr } = await serviceClient.from("access_role_permissions").insert(rows);
       if (permErr) return internalError(request, permErr, "access role permissions insert");
     }
+    await logAdminEvent(serviceClient, {
+      actor: callerId,
+      action: "role_created",
+      targetKind: "role",
+      targetId: created!.id,
+      detail: { name, enabled, permissions: levelsByEntity(permRows) },
+    });
     return jsonResponse({ message: "Access role created.", id: created!.id }, request);
   };
 
@@ -292,7 +307,7 @@ Deno.serve((request) =>
 
     // The built-in Administrator can't be edited, only assigned.
     const { data: existing, error: readErr } = await serviceClient
-      .from("access_roles").select("is_system").eq("id", id).single();
+      .from("access_roles").select("is_system, name, enabled").eq("id", id).single();
     if (readErr) return internalError(request, readErr, "access role read");
     if (existing?.is_system) return jsonResponse({ error: "The built-in Administrator role can't be changed." }, request, 400);
 
@@ -325,6 +340,18 @@ Deno.serve((request) =>
     // leave the role granting nothing, locking out everyone who held it.
     const { error: permErr } = await serviceClient.rpc("replace_role_permissions", { p_role_id: id, p_rows: permRows });
     if (permErr) return internalError(request, permErr, "access role permissions replace");
+    await logAdminEvent(serviceClient, {
+      actor: callerId,
+      action: "role_updated",
+      targetKind: "role",
+      targetId: id,
+      detail: {
+        name,
+        ...changedKeys({ name: existing?.name, enabled: existing?.enabled }, { name, enabled }),
+        // Each entity whose levels changed, as read, write, delete (0 None, 1 Own, 2 All).
+        permissions: changedKeys(levelsByEntity(before), levelsByEntity(permRows)),
+      },
+    });
     return jsonResponse({ message: "Access role updated." }, request);
   };
 
@@ -347,6 +374,7 @@ Deno.serve((request) =>
       .update({ enabled: enabling, updated_at: new Date().toISOString(), updated_by: callerId })
       .eq("id", id);
     if (error) return internalError(request, error, "access role set_enabled");
+    await logAdminEvent(serviceClient, { actor: callerId, action: enabling ? "role_enabled" : "role_disabled", targetKind: "role", targetId: id });
     return jsonResponse({ message: "Access role updated." }, request);
   };
 
@@ -354,7 +382,7 @@ Deno.serve((request) =>
     const id = typeof payload.id === "string" ? payload.id : "";
     if (!isUuid(id)) return jsonResponse({ error: "A valid role id is required." }, request, 400);
     const { data: existing, error: readErr } = await serviceClient
-      .from("access_roles").select("is_system").eq("id", id).single();
+      .from("access_roles").select("is_system, name").eq("id", id).single();
     if (readErr) return internalError(request, readErr, "access role read");
     if (existing?.is_system) return jsonResponse({ error: "The built-in Administrator role can't be deleted." }, request, 400);
     const before = await rolePermissionRows(serviceClient, id);
@@ -367,6 +395,13 @@ Deno.serve((request) =>
     // Assignments cascade away with the role.
     const { error } = await serviceClient.from("access_roles").delete().eq("id", id);
     if (error) return internalError(request, error, "access role delete");
+    await logAdminEvent(serviceClient, {
+      actor: callerId,
+      action: "role_deleted",
+      targetKind: "role",
+      targetId: id,
+      detail: { name: existing?.name ?? null, permissions: levelsByEntity(before) },
+    });
     return jsonResponse({ message: "Access role deleted." }, request);
   };
 

@@ -15,7 +15,7 @@ import { placeRefusal } from "../_shared/document-access.ts";
 import { selectAllRows } from "../_shared/paging.ts";
 import { type DocumentEntityConfig, handleDeleteDocument as sharedDeleteDocument, handleDocumentUploadUrl as sharedDocumentUploadUrl, handleDocumentUrl as sharedDocumentUrl, handleListDocuments as sharedListDocuments, handlePurgeDocument as sharedPurgeDocument, handleRegisterDocument as sharedRegisterDocument, handleRestoreDocument as sharedRestoreDocument, handleUpdateDocument as sharedUpdateDocument } from "../_shared/document-handlers.ts";
 import { callerTeams, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
-import { RATE_LIMIT_RESPONSE, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { RATE_LIMIT_RESPONSE, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { isLiveEntityOf } from "../_shared/legal-entities.ts";
 import { isOffered } from "../_shared/list-links.ts";
 import { applyFolderTemplate } from "../_shared/folder-template-apply.ts";
@@ -530,6 +530,9 @@ Deno.serve((request) =>
       return sharedListDocuments(ctx, engagementDocumentConfig(ctx), request, url.searchParams.get("engagementId") ?? "");
     }
     if (action === "document_url") {
+      if (!(await takeDownloadToken(ctx.serviceClient, ctx.callerId))) {
+        return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
+      }
       return sharedDocumentUrl(ctx, engagementDocumentConfig(ctx), request, url.searchParams.get("documentId") ?? "");
     }
     // Anything else falls through to the default listing by clientId.

@@ -13,8 +13,13 @@ export function parseFolderName(raw: unknown): { ok: true; name: string } | { ok
   return { ok: true, name };
 }
 
-/** Why a folder can't be deleted yet, or null when it is empty. */
-export function folderDeleteRefusal(contents: { folders: number; files: number }): string | null {
+/**
+ * Why a folder can't be deleted yet, or null when it is empty. A removed file
+ * still counts: deleting its folder would drop it onto the record, and a
+ * restore would bring it back outside the folder's lock.
+ */
+export function folderDeleteRefusal(contents: { folders: number; files: number; removedFiles: number }): string | null {
   if (contents.folders > 0 || contents.files > 0) return "Move or delete what is in this folder first.";
+  if (contents.removedFiles > 0) return "This folder still has files in the recycle bin. Restore or delete them first.";
   return null;
 }

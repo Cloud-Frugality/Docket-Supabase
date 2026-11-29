@@ -13,15 +13,15 @@ import { documentStoragePath, validateDocument } from "./documents.ts";
 import { storedUploadRules, type UploadRules } from "./upload-rules.ts";
 import { inspectFile, parseChecksOff } from "./file-inspection.ts";
 import { buildDisplayNameMap } from "./display-names.ts";
-import { callerLevel, LEVEL_ALL, LEVEL_OWN } from "./permissions.ts";
+import { callerLevel, callerTeams, LEVEL_ALL, LEVEL_OWN, requirePermission } from "./permissions.ts";
 import { fileNameClash, legacyMetadata, parseDocumentMetadata, removalRefusal, SAME_FILE_NAME, type DocumentRecord } from "./document-rules.ts";
 import { retentionRefusal } from "./file-approval.ts";
 import { allowedDocumentTypes } from "./document-categories.ts";
 import { appToday } from "./app-date.ts";
 import { loadOrgLocale } from "./organisation-locale.ts";
 import type { ServiceClient } from "./service-client.ts";
-import { fileCanEdit, fileSeen, placeFor, registerFor } from "./document-access-load.ts";
-import { VIEW_ONLY } from "./document-access.ts";
+import { applyOwnScope, fileCanEdit, fileSeen, loadReach, placeFor, registerFor } from "./document-access-load.ts";
+import { VIEW_ONLY, type Reach } from "./document-access.ts";
 import { selectAllRows } from "./paging.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
 
@@ -159,6 +159,23 @@ async function fileEditRefusal(ctx: DocumentHandlerContext, cfg: DocumentEntityC
   return { error: VIEW_ONLY, status: 403 };
 }
 
+/**
+ * What Documents read gives the caller of a client's or engagement's files, so
+ * a record's own list and links show no more than the Documents page does.
+ * `reach` is set at Own: then only their uploads and what they are added to or
+ * shared. A feature request's files are not under Documents and pass.
+ */
+async function documentsReadScope(
+  ctx: DocumentHandlerContext,
+  cfg: Pick<DocumentEntityConfig, "record">,
+): Promise<{ denied: DocumentAccessDenial } | { reach: Reach | null }> {
+  if (cfg.record === "feature_request") return { reach: null };
+  const perm = await requirePermission(ctx.serviceClient, ctx.callerId, "Documents", "read");
+  if (!perm.ok) return { denied: { error: perm.error, status: perm.status } };
+  if (perm.level !== LEVEL_OWN) return { reach: null };
+  return { reach: await loadReach(ctx.serviceClient, ctx.callerId, await callerTeams(ctx.serviceClient, ctx.callerId)) };
+}
+
 /** The file as its history names it. */
 const historyOf = (cfg: Pick<DocumentEntityConfig, "record">, doc: Record<string, unknown>) => ({
   record: cfg.record,
@@ -185,19 +202,23 @@ export async function handleListDocuments(
 
   const denied = await cfg.checkAccess(entityId, "read");
   if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
+  const scope = await documentsReadScope(ctx, cfg);
+  if ("denied" in scope) return jsonResponse({ error: scope.denied.error }, request, scope.denied.status);
 
-  // A client's or engagement's files are the ones the caller sees, through the register.
-  const { data, error } = cfg.record === "feature_request"
-    ? await ctx.serviceClient.from(cfg.table).select(columnsFor(cfg)).eq(cfg.idColumn, entityId).order("created_at", { ascending: false })
-    : await registerFor(ctx.serviceClient, ctx.callerId, LIST_COLUMNS)
-      .eq("record", cfg.record)
-      .eq("record_id", entityId)
-      .order("created_at", { ascending: false })
-      .order("id");
+  // A client's or engagement's files are the ones the caller sees, through the
+  // register. Paged, because an unranged read stops at 1,000.
+  const { data, error } = await selectAllRows(() => {
+    if (cfg.record === "feature_request") {
+      return ctx.serviceClient.from(cfg.table).select(columnsFor(cfg)).eq(cfg.idColumn, entityId)
+        .order("created_at", { ascending: false }).order("id");
+    }
+    const q = registerFor(ctx.serviceClient, ctx.callerId, LIST_COLUMNS).eq("record", cfg.record).eq("record_id", entityId);
+    return (scope.reach ? applyOwnScope(q, ctx.callerId, scope.reach) : q).order("created_at", { ascending: false }).order("id");
+  });
 
   if (error) return internalError(request, error, `list ${cfg.entityLabel} documents`);
 
-  const rows = (data ?? []) as unknown as DocumentRow[];
+  const rows = data as unknown as DocumentRow[];
   const uploaderIds = new Set(
     rows.map((r) => r.uploaded_by).filter((id): id is string => typeof id === "string" && !!id),
   );
@@ -268,6 +289,8 @@ export async function handleDocumentUrl(
   if (!isUuid(documentId)) {
     return jsonResponse({ error: "Invalid documentId." }, request, 400);
   }
+  const scope = await documentsReadScope(ctx, cfg);
+  if ("denied" in scope) return jsonResponse({ error: scope.denied.error }, request, scope.denied.status);
 
   const { doc, error } = await readDocument(ctx, cfg, documentId);
   if (error) return internalError(request, error, `read ${cfg.entityLabel} document`);
@@ -277,6 +300,14 @@ export async function handleDocumentUrl(
   // around an Own-level grant.
   const denied = await cfg.checkAccess(String(doc[cfg.idColumn]), "read");
   if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
+
+  // At Documents Own, a file outside the caller's uploads and reach reads as not there.
+  if (scope.reach) {
+    const own = registerFor(ctx.serviceClient, ctx.callerId, "id", { count: "exact", head: true }).eq("record", cfg.record).eq("id", documentId);
+    const { count, error: ownError } = await applyOwnScope(own, ctx.callerId, scope.reach);
+    if (ownError) return internalError(request, ownError, `read ${cfg.entityLabel} document`);
+    if (!count) return jsonResponse({ error: "Document not found." }, request, 404);
+  }
 
   const { data: signed, error: signError } = await ctx.serviceClient
     .storage
@@ -758,7 +789,8 @@ export async function handlePurgeDocument(
 
   const { error: deleteError } = await ctx.serviceClient.from(cfg.table).delete().eq("id", documentId);
   if (deleteError) return internalError(request, deleteError, `delete ${cfg.entityLabel} document`);
-  await ctx.serviceClient.storage.from(cfg.bucket).remove([doc.storage_path]);
+  const { error: storageError } = await ctx.serviceClient.storage.from(cfg.bucket).remove([doc.storage_path]);
+  if (storageError) console.error(`delete ${cfg.entityLabel} document: 1 stored file left behind`, storageError.message);
   await logDocumentEvent(ctx.serviceClient, historyOf(cfg, doc), "deleted", ctx.callerId);
 
   return jsonResponse({ message: "Document deleted." }, request);

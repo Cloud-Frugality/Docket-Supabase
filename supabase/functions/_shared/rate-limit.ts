@@ -25,6 +25,19 @@ export async function takeRateLimitToken(
   return data === true;
 }
 
+// Reads have their own buckets, apart from changes and generous: someone
+// working by hand never empties one, a script pulling everything does.
+
+/** One token for a download link: a burst of 300, then 5 a second. */
+export function takeDownloadToken(serviceClient: Pick<ServiceClient, "rpc">, callerId: string): Promise<boolean> {
+  return takeRateLimitToken(serviceClient, `download:${callerId}`, 300, 5);
+}
+
+/** One token for a read that walks the whole register: a burst of 60, then 2 a second. */
+export function takeHeavyReadToken(serviceClient: Pick<ServiceClient, "rpc">, callerId: string): Promise<boolean> {
+  return takeRateLimitToken(serviceClient, `read:${callerId}`, 60, 2);
+}
+
 /** The standard refusal payload for a rate-limited caller. */
 export const RATE_LIMIT_RESPONSE = {
   status: 429,

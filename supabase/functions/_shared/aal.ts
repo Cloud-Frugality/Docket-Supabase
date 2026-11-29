@@ -18,6 +18,14 @@ export function readAal(token: string): string {
   }
 }
 
+/**
+ * Whether a profile's status lets its owner in. Anything but active is out: a
+ * disabled person, and a token whose profile has gone.
+ */
+export function isActiveStatus(status: unknown): boolean {
+  return status === "active";
+}
+
 /** True when the token has completed MFA (reached AAL2). */
 export function isAal2(token: string): boolean {
   return readAal(token) === "aal2";

@@ -12,8 +12,8 @@ export interface AuthorizedContext {
 }
 
 /**
- * The preamble every business function shares: CORS preflight, env, then JWT
- * and AAL2 checks via assertAuthorizedCaller. The handler only runs once all
+ * The preamble every business function shares: CORS preflight, env, then the
+ * JWT, AAL2 and active-profile checks via assertAuthorizedCaller. The handler only runs once all
  * of that passes.
  */
 export async function withAuthorizedCaller(

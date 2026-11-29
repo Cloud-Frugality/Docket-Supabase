@@ -93,6 +93,8 @@ export async function loadReach(serviceClient: ServiceClient, callerId: string, 
         ? q.or(`profile_id.eq.${callerId},team_id.in.(${caller.teamIds.join(",")})`)
         : q.eq("profile_id", callerId))
         .or(`expires_at.is.null,expires_at.gt."${now}"`)
+        // A share the caller gave a team of their own opens nothing more to them.
+        .or(`team_id.is.null,shared_by.is.null,shared_by.neq.${callerId}`)
         .order("id");
     }),
   ]);

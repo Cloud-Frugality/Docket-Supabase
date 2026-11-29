@@ -5,6 +5,14 @@
 
 const FEED_PAGE_SIZE = 1000;
 
+/**
+ * PostgREST's answer to a counted .range() that starts past the last row
+ * (PGRST103). A list treats it as an empty page, not a failure.
+ */
+export function isPastTheEnd(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "PGRST103";
+}
+
 export async function selectAllRows(
   // deno-lint-ignore no-explicit-any
   makeQuery: () => any,

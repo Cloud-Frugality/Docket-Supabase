@@ -18,6 +18,7 @@ import { parseUploadRules, storedUploadRules, uploadMimeTypes } from "../_shared
 import { parseChecksOff, UPLOAD_CHECKS } from "../_shared/file-inspection.ts";
 import { parseCategoryFields, storedFields } from "../_shared/document-fields.ts";
 import { allowedDocumentTypes } from "../_shared/document-categories.ts";
+import { changedKeys, logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
 import { draftRuleRight, parseGroupName, parseRetentionYears, RULE_SCOPES, type RuleScope } from "../_shared/file-approval.ts";
 import {
   canManageMembers,
@@ -135,6 +136,8 @@ Deno.serve((request) =>
     return { scope, id: null, teamId, clientId, canRead: allowed, canEdit: allowed };
   };
   const RULE_COLUMN: Record<RuleScope, string> = { team: "team_id", client: "client_id", engagement: "engagement_id" };
+  // One line of admin history, by the caller.
+  const history = (event: Omit<AdminEventInput, "actor">) => logAdminEvent(serviceClient, { actor: callerId, ...event });
 
   // Reads
   if (request.method === "GET") {
@@ -349,17 +352,19 @@ Deno.serve((request) =>
     if (resource === "approver_groups") {
       const teamId = url.searchParams.get("teamId") ?? "";
       if (teamId && !isUuid(teamId)) return jsonResponse({ error: "A valid team id is required." }, request, 400);
+      // A team's groups and who is in them are for its members and global admins.
+      const role = teamId ? await roleInTeam(serviceClient, teamId, callerId) : null;
+      if (teamId && !globalAdmin && !role) return jsonResponse({ error: "You are not a member of that team." }, request, 403);
       const { data: groups, error } = await selectAllRows(() => {
         const q = serviceClient.from("approver_groups").select("id, team_id, name, requires_all");
         return (teamId ? q.or(`team_id.is.null,team_id.eq.${teamId}`) : q.is("team_id", null)).order("name").order("id");
       });
       if (error) return internalError(request, error, "approver groups");
       const groupIds = groups.map((g) => String(g.id));
-      const [members, rules, role] = await Promise.all([
+      const [members, rules] = await Promise.all([
         selectForIds(groupIds, (chunk) =>
           serviceClient.from("approver_group_members").select("group_id, profile_id").in("group_id", chunk).order("group_id").order("profile_id")),
         selectForIds(groupIds, (chunk) => serviceClient.from("approval_rules").select("id, group_id").in("group_id", chunk).order("id")),
-        teamId ? roleInTeam(serviceClient, teamId, callerId) : Promise.resolve(null),
       ]);
       if (members.error ?? rules.error) return internalError(request, members.error ?? rules.error, "approver group members");
       const names = await buildDisplayNameMap(serviceClient, members.data.map((m) => String(m.profile_id)));
@@ -575,6 +580,7 @@ Deno.serve((request) =>
       if (isUniqueViolation(error)) return jsonResponse({ error: "A team with that name already exists." }, request, 409);
       return internalError(request, error, "team insert");
     }
+    await history({ action: "team_created", targetKind: "team", targetId: data.id, teamId: data.id, detail: { name: details.name, countryCode } });
     return jsonResponse({ message: "Team created.", id: data.id }, request);
   };
 
@@ -622,6 +628,13 @@ Deno.serve((request) =>
       return internalError(request, error, "team update");
     }
     if ((data ?? []).length === 0) return jsonResponse({ error: "Team not found." }, request, 404);
+    await history({
+      action: "team_updated",
+      targetKind: "team",
+      targetId: teamId,
+      teamId,
+      detail: { name: details.name, country_code: countryCode, is_active: payload.isActive !== false, ...profile.value },
+    });
     return jsonResponse({ message: "Team updated." }, request);
   };
 
@@ -631,11 +644,13 @@ Deno.serve((request) =>
     if (!isUuid(teamId)) return jsonResponse({ error: "A valid team id is required." }, request, 400);
     // Memberships cascade away with the team; the clients and engagements it
     // owns block the delete (on delete restrict).
-    const { error } = await serviceClient.from("teams").delete().eq("id", teamId);
+    const { data: gone, error } = await serviceClient.from("teams").delete().eq("id", teamId).select("name");
     if ((error as { code?: string } | null)?.code === "23503") {
       return jsonResponse({ error: "This team owns clients or engagements, so it can't be deleted. Switch it off instead." }, request, 409);
     }
     if (error) return internalError(request, error, "team delete");
+    // The team column is left empty: the team it would name has gone.
+    if (gone?.length) await history({ action: "team_deleted", targetKind: "team", targetId: teamId, detail: { name: gone[0].name } });
     return jsonResponse({ message: "Team deleted." }, request);
   };
 
@@ -660,12 +675,27 @@ Deno.serve((request) =>
       return jsonResponse({ error: "Every member must be an active person." }, request, 400);
     }
 
+    // Who was in the team and as what, so the history says who came, went or changed role.
+    const { data: before } = await selectAllRows(() =>
+      serviceClient.from("team_members").select("user_id, role").eq("team_id", teamId).order("user_id")
+    );
     const { error } = await serviceClient.rpc("replace_team_members", {
       p_team_id: teamId,
       p_rows: normalized.rows,
       p_actor: callerId,
     });
     if (error) return internalError(request, error, "team members replace");
+    await history({
+      action: "team_members_saved",
+      targetKind: "team",
+      targetId: teamId,
+      teamId,
+      // Each person whose place changed: their role before and after, null for not in the team.
+      detail: changedKeys(
+        Object.fromEntries(before.map((m) => [String(m.user_id), m.role])),
+        Object.fromEntries(normalized.rows.map((m) => [m.user_id, m.role])),
+      ),
+    });
     return jsonResponse({ message: "Team members saved." }, request);
   };
 
@@ -712,6 +742,9 @@ Deno.serve((request) =>
         { onConflict: "team_id,user_id", ignoreDuplicates: true },
       );
       if (error) return internalError(request, error, "add to teams");
+    }
+    if (add.length > 0 || remove.length > 0) {
+      await history({ action: "person_teams_changed", targetKind: "person", targetId: personId, detail: { addedTo: add, removedFrom: remove } });
     }
     return jsonResponse({ message: "Teams saved." }, request);
   };
@@ -796,6 +829,24 @@ Deno.serve((request) =>
       p_actor: callerId,
     });
     if (error) return internalError(request, error, "organisation locale");
+    const saved: Record<string, unknown> = {
+      name,
+      ...terms,
+      time_zone: timeZone,
+      date_format: dateFormat,
+      clients_enabled: clientsEnabled,
+      engagements_enabled: engagementsEnabled,
+      allow_self_approval: allowSelfApproval,
+      bin_retention_days: binDays.days,
+      default_country_code: country,
+      lock_country: lockCountry,
+      default_currency: currency,
+      lock_currency: lockCurrency,
+      ...(upload?.ok ? { upload_types: upload.rules.types, upload_max_mb: upload.rules.maxMb } : {}),
+    };
+    // Only what this save changed, against the organisation as it was read above.
+    const was = Object.fromEntries(Object.keys(saved).map((key) => [key, (org as Record<string, unknown>)[key]]));
+    await history({ action: "organisation_updated", targetKind: "organisation", targetId: org.id, detail: changedKeys(was, saved) });
     return jsonResponse({ message: "Organisation updated." }, request);
   };
 
@@ -813,6 +864,12 @@ Deno.serve((request) =>
       .update({ upload_checks_off: off, updated_at: new Date().toISOString(), updated_by: callerId })
       .eq("id", org.id);
     if (error) return internalError(request, error, "upload checks");
+    await history({
+      action: "upload_checks_saved",
+      targetKind: "organisation",
+      targetId: org.id,
+      detail: { from: parseChecksOff(org.upload_checks_off) ?? [], to: off },
+    });
     return jsonResponse({ message: "Upload security saved." }, request);
   };
 
@@ -862,6 +919,7 @@ Deno.serve((request) =>
     }
     const unitsRefused = await saveTypeUnits(String(data.id), details.unitIds);
     if (unitsRefused) return unitsRefused;
+    await history({ action: "setting_saved", targetKind: "engagement_type", targetId: data.id, detail: { name: details.name, businessUnitIds: details.unitIds } });
     return jsonResponse({ message: "Engagement type created.", id: data.id }, request);
   };
 
@@ -886,6 +944,12 @@ Deno.serve((request) =>
     if ((data ?? []).length === 0) return jsonResponse({ error: "Engagement type not found." }, request, 404);
     const unitsRefused = await saveTypeUnits(typeId, details.unitIds);
     if (unitsRefused) return unitsRefused;
+    await history({
+      action: "setting_saved",
+      targetKind: "engagement_type",
+      targetId: typeId,
+      detail: { name: details.name, isActive: payload.isActive !== false, businessUnitIds: details.unitIds },
+    });
     return jsonResponse({ message: "Engagement type updated." }, request);
   };
 
@@ -915,6 +979,7 @@ Deno.serve((request) =>
       if (isUniqueViolation(error)) return jsonResponse({ error: "A business unit with that name already exists." }, request, 409);
       return internalError(request, error, "business unit insert");
     }
+    await history({ action: "setting_saved", targetKind: "business_unit", targetId: data.id, detail: { name: details.name } });
     return jsonResponse({ message: "Business unit created.", id: data.id }, request);
   };
 
@@ -934,6 +999,7 @@ Deno.serve((request) =>
       return internalError(request, error, "business unit update");
     }
     if ((data ?? []).length === 0) return jsonResponse({ error: "Business unit not found." }, request, 404);
+    await history({ action: "setting_saved", targetKind: "business_unit", targetId: unitId, detail: { name: details.name, isActive: payload.isActive !== false } });
     return jsonResponse({ message: "Business unit updated." }, request);
   };
 
@@ -942,12 +1008,13 @@ Deno.serve((request) =>
   const deleteListEntry = async (table: "business_units" | "engagement_types", id: unknown, noun: string): Promise<Response> => {
     if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
     if (!isUuid(id)) return jsonResponse({ error: `A valid ${noun} id is required.` }, request, 400);
-    const { data, error } = await serviceClient.from(table).delete().eq("id", id).select("id");
+    const { data, error } = await serviceClient.from(table).delete().eq("id", id).select("id, name");
     if (error) {
       if (error.code === "23503") return jsonResponse({ error: `This ${noun} is in use. Switch it off instead.` }, request, 409);
       return internalError(request, error, `${noun} delete`);
     }
     if ((data ?? []).length === 0) return jsonResponse({ error: "Not found." }, request, 404);
+    await history({ action: "setting_deleted", targetKind: noun.replace(" ", "_"), targetId: id, detail: { name: data[0].name } });
     return jsonResponse({ message: "Deleted." }, request);
   };
   const deleteBusinessUnit = () => deleteListEntry("business_units", payload.unitId, "business unit");
@@ -959,12 +1026,23 @@ Deno.serve((request) =>
   const saveOurEntity = async (): Promise<Response> => {
     if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
     const result = await saveEntity(serviceClient, null, payload, callerId);
+    if (result.status === 200) {
+      await history({
+        action: "setting_saved",
+        targetKind: "legal_entity",
+        targetId: typeof result.body.id === "string" ? result.body.id : null,
+        detail: { registeredName: typeof payload.registeredName === "string" ? payload.registeredName.trim() : null },
+      });
+    }
     return jsonResponse(result.body, request, result.status);
   };
 
   const deleteOurEntity = async (): Promise<Response> => {
     if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
     const result = await deleteEntity(serviceClient, null, payload.entityId);
+    if (result.status === 200) {
+      await history({ action: "setting_deleted", targetKind: "legal_entity", targetId: typeof payload.entityId === "string" ? payload.entityId : null });
+    }
     return jsonResponse(result.body, request, result.status);
   };
 
@@ -996,6 +1074,7 @@ Deno.serve((request) =>
       p_actor: callerId,
     });
     if (error) return internalError(request, error, "team settings");
+    await history({ action: "team_settings_saved", targetKind: "team", targetId: teamId, teamId, detail: { defaultEntityId, email, approverIds } });
     return jsonResponse({ message: "Team settings saved." }, request);
   };
 
@@ -1046,7 +1125,20 @@ Deno.serve((request) =>
           .eq("id", categoryId);
         if (keptError) return internalError(request, keptError, "category retention and fields");
       }
-      return (await saveLinks(categoryId)) ?? jsonResponse({ message: "Category saved." }, request);
+      const linksRefused = await saveLinks(categoryId);
+      if (linksRefused) return linksRefused;
+      await history({
+        action: "setting_saved",
+        targetKind: "document_category",
+        targetId: categoryId,
+        detail: {
+          name: details.name,
+          isActive: payload.isActive !== false,
+          isBinding: payload.isBinding === true,
+          ...(retention?.ok ? { retentionYears: retention.years } : {}),
+        },
+      });
+      return jsonResponse({ message: "Category saved." }, request);
     }
     const { data: org, error: orgErr } = await serviceClient.from("organisations").select("id").order("created_at").limit(1).single();
     if (orgErr) return internalError(request, orgErr, "organisation");
@@ -1058,7 +1150,15 @@ Deno.serve((request) =>
       .select("id")
       .single();
     if (error) return isUniqueViolation(error) ? duplicate() : internalError(request, error, "category insert");
-    return (await saveLinks(String(data.id))) ?? jsonResponse({ message: "Category created.", id: data.id }, request);
+    const linksRefused = await saveLinks(String(data.id));
+    if (linksRefused) return linksRefused;
+    await history({
+      action: "setting_saved",
+      targetKind: "document_category",
+      targetId: data.id,
+      detail: { name: details.name, isBinding: payload.isBinding === true, retentionYears: retention?.ok ? retention.years : null },
+    });
+    return jsonResponse({ message: "Category created.", id: data.id }, request);
   };
 
   const deleteDocumentCategory = async (): Promise<Response> => {
@@ -1076,6 +1176,7 @@ Deno.serve((request) =>
     }
     const { error } = await serviceClient.from("document_categories").delete().eq("id", categoryId);
     if (error) return internalError(request, error, "category delete");
+    await history({ action: "setting_deleted", targetKind: "document_category", targetId: categoryId, detail: { name: category.name } });
     return jsonResponse({ message: "Category deleted." }, request);
   };
 
@@ -1117,6 +1218,13 @@ Deno.serve((request) =>
       return internalError(request, error, "approver group save");
     }
     if (!data) return jsonResponse({ error: "Group not found." }, request, 404);
+    await history({
+      action: "approver_group_saved",
+      targetKind: "approver_group",
+      targetId: data,
+      teamId,
+      detail: { name: parsed.name, requiresAll: payload.requiresAll === true, memberIds },
+    });
     return jsonResponse({ message: "Group saved.", id: data }, request);
   };
 
@@ -1124,13 +1232,14 @@ Deno.serve((request) =>
   const deleteApproverGroup = async (): Promise<Response> => {
     const groupId = payload.groupId;
     if (!isUuid(groupId)) return jsonResponse({ error: "Invalid group id." }, request, 400);
-    const { data: group, error: readErr } = await serviceClient.from("approver_groups").select("id, team_id").eq("id", groupId).maybeSingle();
+    const { data: group, error: readErr } = await serviceClient.from("approver_groups").select("id, team_id, name").eq("id", groupId).maybeSingle();
     if (readErr) return internalError(request, readErr, "approver group read");
     if (!group) return jsonResponse({ error: "Group not found." }, request, 404);
     const teamId = typeof group.team_id === "string" ? group.team_id : null;
     if (!(await mayKeepGroups(teamId))) return jsonResponse({ error: GROUPS_ONLY(teamId) }, request, 403);
     const { error } = await serviceClient.from("approver_groups").delete().eq("id", groupId);
     if (error) return internalError(request, error, "approver group delete");
+    await history({ action: "approver_group_deleted", targetKind: "approver_group", targetId: groupId, teamId, detail: { name: group.name } });
     return jsonResponse({ message: "Group deleted." }, request);
   };
 
@@ -1163,6 +1272,13 @@ Deno.serve((request) =>
       if (error.code === "23503") return jsonResponse({ error: "That category or group no longer exists." }, request, 400);
       return internalError(request, error, "approval rule");
     }
+    await history({
+      action: groupId ? "approval_rule_set" : "approval_rule_removed",
+      targetKind: target.scope,
+      targetId: target.id,
+      teamId: target.teamId,
+      detail: { categoryId, groupId },
+    });
     return jsonResponse({ message: groupId ? "Rule saved." : "Rule removed." }, request);
   };
 
@@ -1179,6 +1295,7 @@ Deno.serve((request) =>
       const { data, error } = await serviceClient.from("folder_templates").update(stamp).eq("id", payload.templateId).select("id").maybeSingle();
       if (error) return internalError(request, error, "folder template update");
       if (!data) return jsonResponse({ error: "Template not found." }, request, 404);
+      await history({ action: "setting_saved", targetKind: "folder_template", targetId: data.id });
       return jsonResponse({ message: "Template saved.", id: data.id }, request);
     }
     const kind = payload.kind;
@@ -1202,6 +1319,7 @@ Deno.serve((request) =>
       if (error.code === "23503") return jsonResponse({ error: "That team or engagement type no longer exists." }, request, 400);
       return internalError(request, error, "folder template insert");
     }
+    await history({ action: "setting_saved", targetKind: "folder_template", targetId: data.id, teamId, detail: { kind, engagementTypeId } });
     return jsonResponse({ message: "Template saved.", id: data.id }, request);
   };
 
@@ -1210,6 +1328,7 @@ Deno.serve((request) =>
     if (!isUuid(payload.templateId)) return jsonResponse({ error: "Invalid template id." }, request, 400);
     const { error } = await serviceClient.from("folder_templates").delete().eq("id", payload.templateId);
     if (error) return internalError(request, error, "folder template delete");
+    await history({ action: "setting_deleted", targetKind: "folder_template", targetId: payload.templateId });
     return jsonResponse({ message: "Template deleted." }, request);
   };
 

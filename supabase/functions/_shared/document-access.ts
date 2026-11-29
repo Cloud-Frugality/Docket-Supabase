@@ -64,6 +64,19 @@ export function mayRemoveShare(input: {
   return input.sharedBy === input.callerId || input.globalAdmin || (!!input.teamId && input.adminTeamIds.includes(input.teamId));
 }
 
+export const OWN_FILES_ONLY = "You can only share, lock or add people to files you uploaded.";
+
+/**
+ * At Documents write Own, sharing, locking and adding people are for the
+ * files you uploaded: never a client, engagement or folder, and never someone
+ * else's file. `writeLevel` is 0 none, 1 Own, 2 All; only Own is narrowed here.
+ * The item's team admins and global admins keep its locks whatever their role.
+ */
+export function ownWriteRefusal(writeLevel: number, kind: AccessKind, uploadedByCaller: boolean, admin: boolean): string | null {
+  if (writeLevel !== 1 || admin) return null;
+  return kind === "file" && uploadedByCaller ? null : OWN_FILES_ONLY;
+}
+
 export const LOCKED_SHARE = "A locked item can't be shared. Add the person to it instead.";
 export const VIEW_ONLY = "You can view this file but not change it.";
 

@@ -7,9 +7,10 @@ import { appToday } from "../_shared/app-date.ts";
 import { expiryForSave, isEmail, isIsoDateString, isPersonName, isUuid, MAX_NAME, overMaxLength } from "../_shared/validation.ts";
 import { LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
-import { normalizePersonDetails, normalizeSigning, touchesSigning } from "../_shared/person-rules.ts";
+import { changesOthersDelegate, normalizePersonDetails, normalizeSigning, touchesSigning } from "../_shared/person-rules.ts";
 import { isLiveEntityOf } from "../_shared/legal-entities.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
+import { logAdminEvent } from "../_shared/admin-events.ts";
 
 // People
 // A person and their login are one profiles row keyed by the auth user id,
@@ -208,9 +209,10 @@ Deno.serve((request) =>
 
     /**
      * The working details and signing authority a payload carries, checked:
-     * signing needs Users & Access Roles write, the employing entity must be
-     * one of ours, and a delegate another active person. Returns the columns
-     * to write, or the refusal.
+     * signing needs Users & Access Roles write, as does naming somebody
+     * else's delegate; the employing entity must be one of ours, and a
+     * delegate another active person. Returns the columns to write, or the
+     * refusal.
      */
     async function detailsUpdate(forPersonId: string | null): Promise<Record<string, unknown> | Response> {
       const details = normalizePersonDetails(payload, forPersonId);
@@ -228,16 +230,28 @@ Deno.serve((request) =>
         }
       }
       const entity = details.value.employing_entity_id;
+      const { data: current, error: currentError } = forPersonId
+        ? await serviceClient.from("profiles").select("employing_entity_id, delegate_id").eq("id", forPersonId).maybeSingle()
+        : { data: null, error: null };
+      if (currentError) return internalError(request, currentError, "read person");
       if (entity) {
-        const { data: current } = forPersonId
-          ? await serviceClient.from("profiles").select("employing_entity_id").eq("id", forPersonId).maybeSingle()
-          : { data: null };
         // One already set passes even if since switched off.
         if (current?.employing_entity_id !== entity && !(await isLiveEntityOf(serviceClient, entity, null))) {
           return jsonResponse({ error: "The employing entity must be one of our live entities." }, request, 400);
         }
       }
       const delegate = details.value.delegate_id;
+      if ("delegate_id" in details.value && changesOthersDelegate({
+        callerId,
+        personId: forPersonId,
+        current: typeof current?.delegate_id === "string" ? current.delegate_id : null,
+        next: delegate ?? null,
+      })) {
+        const accountPerm = await requirePermission(serviceClient, callerId, ACCOUNT_ENTITY, "write");
+        if (!accountPerm.ok) {
+          return jsonResponse({ error: "Changing someone else's approval delegate needs Access Roles write." }, request, 403);
+        }
+      }
       if (delegate) {
         const { data } = await serviceClient.from("profiles").select("id").eq("id", delegate).eq("status", "active").maybeSingle();
         if (!data) return jsonResponse({ error: "The delegate must be an active person." }, request, 400);
@@ -291,6 +305,13 @@ Deno.serve((request) =>
         await serviceClient.auth.admin.deleteUser(userId);
         return internalError(request, rolesError ?? profileError);
       }
+      await logAdminEvent(serviceClient, {
+        actor: callerId,
+        action: "person_invited",
+        targetKind: "person",
+        targetId: userId,
+        detail: { name: `${names.firstName} ${names.lastName}`, roleIds },
+      });
       return jsonResponse({ message: "Invite sent.", id: userId }, request);
     }
 
@@ -339,12 +360,26 @@ Deno.serve((request) =>
         if (!(await rolesKeepAdministrator(serviceClient, roleIds)) && (await wouldStrandTheSystem(serviceClient, personId))) {
           return jsonResponse({ error: LAST_ADMIN_ERROR }, request, 400);
         }
+        // The roles held until now, for the history.
+        const { data: held } = await serviceClient.from("user_access_roles").select("role_id").eq("user_id", personId);
         const { error: rolesError } = await serviceClient.rpc("replace_user_roles", {
           p_user_id: personId,
           p_role_ids: roleIds,
           p_actor: callerId,
         });
         if (rolesError) return internalError(request, rolesError);
+        const from = ((held ?? []) as Array<{ role_id: string }>).map((r) => r.role_id).sort();
+        const to = [...roleIds].sort();
+        // The form sends the roles on every save; only a change is history.
+        if (from.join() !== to.join()) {
+          await logAdminEvent(serviceClient, {
+            actor: callerId,
+            action: "person_roles_changed",
+            targetKind: "person",
+            targetId: personId,
+            detail: { from, to },
+          });
+        }
       }
 
       const { error } = await serviceClient.from("profiles").update(update).eq("id", personId);
@@ -373,6 +408,12 @@ Deno.serve((request) =>
           : { status: "active", expires_at: null, updated_by: callerId })
         .eq("id", personId);
       if (error) return internalError(request, error);
+      await logAdminEvent(serviceClient, {
+        actor: callerId,
+        action: isDisabled ? "person_disabled" : "person_enabled",
+        targetKind: "person",
+        targetId: personId,
+      });
       return jsonResponse({ message: isDisabled ? "Person disabled." : "Person enabled." }, request);
     }
 
@@ -397,6 +438,7 @@ Deno.serve((request) =>
         }
         return internalError(request, inviteError);
       }
+      await logAdminEvent(serviceClient, { actor: callerId, action: "invite_resent", targetKind: "person", targetId: personId });
       return jsonResponse({ message: "Invitation sent again." }, request);
     }
 
@@ -414,6 +456,7 @@ Deno.serve((request) =>
       // block re-enrolment with a friendly-name clash.
       const { error: purgeErr } = await serviceClient.rpc("purge_unverified_mfa_factors", { target_user: personId });
       if (purgeErr) return internalError(request, purgeErr);
+      await logAdminEvent(serviceClient, { actor: callerId, action: "person_mfa_reset", targetKind: "person", targetId: personId });
       return jsonResponse({ message: "MFA reset. They will re-register an authenticator on next sign-in." }, request);
     }
 
@@ -427,6 +470,8 @@ Deno.serve((request) =>
       if (await wouldStrandTheSystem(serviceClient, personId)) {
         return jsonResponse({ error: LAST_ADMIN_ERROR }, request, 400);
       }
+      // Read before it goes: the history keeps the name, since the profile won't.
+      const { data: leaving } = await serviceClient.from("profiles").select("full_name").eq("id", personId).maybeSingle();
       const { error } = await serviceClient.auth.admin.deleteUser(personId);
       if (error) {
         if (/foreign key|violates|database error|unexpected failure/i.test(String(error.message))) {
@@ -434,6 +479,13 @@ Deno.serve((request) =>
         }
         return internalError(request, error);
       }
+      await logAdminEvent(serviceClient, {
+        actor: callerId,
+        action: "person_deleted",
+        targetKind: "person",
+        targetId: personId,
+        detail: { name: leaving?.full_name ?? null },
+      });
       return jsonResponse({ message: "Person deleted." }, request);
     }
 

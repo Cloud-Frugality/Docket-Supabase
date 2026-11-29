@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.111.0";
-import { isAal2 } from "./aal.ts";
+import { isAal2, isActiveStatus } from "./aal.ts";
 import type { ServiceClient } from "./service-client.ts";
 
 export interface AuthResult {
@@ -22,7 +22,8 @@ function getBearerToken(request: Request): string {
 }
 
 /**
- * Validates the caller's JWT and returns two clients:
+ * Validates the caller's JWT, MFA level and that their profile is still
+ * active, and returns two clients:
  *
  * - `authClient`: publishable key plus the caller's token, so RLS applies. Use
  *   it for normal reads and writes.
@@ -54,10 +55,8 @@ export async function assertAuthorizedCaller(
   });
 
   // Checked locally against the project's signing key: the tokens are ES256, so
-  // getClaims checks signature and expiry without a call to the auth server. A
-  // login disabled after its token was issued is still refused by
-  // caller_permission_levels, which every gated action checks. getUser is the
-  // fallback for symmetric-key projects.
+  // getClaims checks signature and expiry without a call to the auth server.
+  // getUser is the fallback for symmetric-key projects.
   const callerId = await verifiedCallerId(authClient, accessToken);
   if (!callerId) {
     return { ok: false as const, status: 401, error: "Unauthorized." };
@@ -76,6 +75,17 @@ export async function assertAuthorizedCaller(
       persistSession: false,
     },
   });
+
+  // A token outlives the login it was issued to: someone disabled since then
+  // still holds a good one, so the profile is asked on every request.
+  const { data: profile, error: profileError } = await serviceClient.from("profiles").select("status").eq("id", callerId).maybeSingle();
+  if (profileError) {
+    console.error("caller status:", profileError.message);
+    return { ok: false as const, status: 500, error: "Unable to check your account. Try again." };
+  }
+  if (!isActiveStatus(profile?.status)) {
+    return { ok: false as const, status: 403, error: "Your account is disabled. Ask an administrator to enable it." };
+  }
 
   return {
     ok: true as const,

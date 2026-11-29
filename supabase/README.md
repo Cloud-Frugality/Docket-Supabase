@@ -26,7 +26,7 @@ Set in the Supabase dashboard (not the frontend `.env`):
 
 ## The nightly recycle bin job
 
-`bin_sweep` deletes for good what has been in the recycle bin longer than the organisation keeps it. The database calls it every night (`cron.schedule('recycle-bin-sweep', ...)`, 01:15 UTC). It has no signed-in caller, so it is the one function deployed with `--no-verify-jwt`, and it lets in only a call carrying `CRON_SECRET` in the `x-cron-secret` header.
+`bin_sweep` deletes for good what has been in the recycle bin longer than the organisation keeps it, then clears uploads that were never filed (stored objects older than a day that no file row names, up to 500 a night, oldest first). The database calls it every night (`cron.schedule('recycle-bin-sweep', ...)`, 01:15 UTC). It has no signed-in caller, so it is the one function deployed with `--no-verify-jwt`, and it lets in only a call carrying `CRON_SECRET` in the `x-cron-secret` header.
 
 Set once per project, in the SQL editor, never in a migration:
 
