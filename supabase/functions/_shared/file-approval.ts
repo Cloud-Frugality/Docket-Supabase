@@ -129,6 +129,29 @@ export function retentionRefusal(file: { onHold: boolean; retainUntil: string | 
   return null;
 }
 
+/** The holds above a file: on its engagement (when it is on one) and on its client. */
+export interface PlaceHold {
+  client: boolean;
+  engagement: boolean;
+}
+
+/**
+ * Why a file must stay as it is because the place it is filed on is on hold,
+ * or null. A hold on a client covers its engagements' files too. It stops
+ * what a hold on the file itself stops: removing, deleting, disposing of and
+ * moving it away.
+ */
+export function placeHoldRefusal(place: PlaceHold): string | null {
+  if (place.engagement) return "This file's engagement is on hold, so the file stays as it is.";
+  if (place.client) return "This file's client is on hold, so the file stays as it is.";
+  return null;
+}
+
+/** Whether a file is held, counting its own hold and its place's. */
+export function isHeld(file: { onHold: boolean }, place: PlaceHold): boolean {
+  return file.onHold || place.client || place.engagement;
+}
+
 /** A retention period as sent: whole years from 1 to the limit, or null for none. */
 export function parseRetentionYears(raw: unknown): { ok: true; years: number | null } | { ok: false; error: string } {
   if (raw === null || raw === undefined || raw === "") return { ok: true, years: null };

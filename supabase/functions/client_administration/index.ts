@@ -7,14 +7,13 @@ import { isCountryCode, isDisplayName, isUuid, MAX_NAME, overMaxLength } from ".
 import { INDUSTRIES, inVocabulary, vocabularyError } from "../_shared/vocabularies.ts";
 import { callerTeams, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
 import {
-  type CallerTeams,
   clientCreateError,
   clientDeleteError,
   clientDetailsError,
   duplicateNameError,
 } from "../_shared/engagement-rules.ts";
-import { clientsFor, engagementsFor, placeFor, teamParam } from "../_shared/document-access-load.ts";
-import { placeRefusal } from "../_shared/document-access.ts";
+import { clientsFor, engagementsFor, teamParam } from "../_shared/document-access-load.ts";
+import { clientDocumentConfig, clientRefusal, type RecordContext } from "../_shared/record-documents.ts";
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { listEntities, saveEntity } from "../_shared/legal-entities.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
@@ -23,7 +22,6 @@ import { applyFolderTemplate } from "../_shared/folder-template-apply.ts";
 import { retentionRefusal } from "../_shared/file-approval.ts";
 import { logAdminEvent } from "../_shared/admin-events.ts";
 import {
-  type DocumentEntityConfig,
   handleDeleteDocument,
   handleDocumentUploadUrl,
   handleDocumentUrl,
@@ -59,7 +57,7 @@ function detailsFrom(payload: Record<string, unknown>) {
  */
 async function buildSnapshot(serviceClient: ServiceClient, callerId: string, createdBy: string | null, teamId: string | null) {
   const CLIENT_COLUMNS =
-    "id, name, short_name, industry, country_code, primary_contact_name, primary_contact_email, archived_at, created_at, created_by, team_id, restricted, teams(name)";
+    "id, name, short_name, industry, country_code, primary_contact_name, primary_contact_email, archived_at, created_at, created_by, team_id, restricted, on_hold, teams(name)";
   const { data: clients, error: clientError } = await selectAllRows(() => {
     let query = clientsFor(serviceClient, callerId, CLIENT_COLUMNS);
     if (createdBy) query = query.eq("created_by", createdBy);
@@ -116,6 +114,7 @@ async function buildSnapshot(serviceClient: ServiceClient, callerId: string, cre
       teamId: str(client.team_id),
       teamName: str((client.teams as { name?: unknown } | null)?.name),
       restricted: client.restricted === true,
+      onHold: client.on_hold === true,
       isArchived: client.archived_at !== null && client.archived_at !== undefined,
       createdAtUtc: str(client.created_at),
       createdByDisplayName: typeof client.created_by === "string"
@@ -125,34 +124,7 @@ async function buildSnapshot(serviceClient: ServiceClient, callerId: string, cre
   };
 }
 
-type ClientContext = {
-  serviceClient: ServiceClient;
-  callerId: string;
-  /** The caller's teams, for the team rules. */
-  teams: CallerTeams;
-  /** Set at Own level: Own on Clients is the clients you created. */
-  ownOnly?: boolean;
-};
-
-/** Why the caller can't use this client, or null. Own on Clients is the clients you created. */
-async function clientRefusal(ctx: ClientContext, clientId: string, intent: "read" | "write"): Promise<{ status: number; error: string } | null> {
-  let place;
-  try {
-    place = await placeFor(ctx.serviceClient, ctx.callerId, "client", clientId);
-  } catch (error) {
-    console.error("client access:", (error as { message?: string }).message ?? error);
-    return { status: 500, error: "Unable to read the client." };
-  }
-  const refused = placeRefusal(place, intent, "client");
-  if (refused) return refused;
-  if (ctx.ownOnly) {
-    const { data } = await ctx.serviceClient.from("clients").select("created_by").eq("id", clientId).maybeSingle();
-    if (data?.created_by !== ctx.callerId) return { status: 403, error: "That client is not yours." };
-  }
-  return null;
-}
-
-async function handleGetSnapshot(ctx: ClientContext, request: Request, teamId: string | null): Promise<Response> {
+async function handleGetSnapshot(ctx: RecordContext, request: Request, teamId: string | null): Promise<Response> {
   const snapshot = await buildSnapshot(ctx.serviceClient, ctx.callerId, ctx.ownOnly ? ctx.callerId : null, teamId);
   if (!snapshot.ok) {
     return jsonResponse({ error: snapshot.error }, request, 500);
@@ -187,7 +159,7 @@ function fieldsFrom(payload: Record<string, unknown>) {
 }
 
 async function handleCreateClient(
-  ctx: ClientContext,
+  ctx: RecordContext,
   request: Request,
   payload: Record<string, unknown>,
 ): Promise<Response> {
@@ -256,7 +228,7 @@ async function handleCreateClient(
 // Archive, or bring back: an archived client leaves every list and its
 // engagements with it, but nothing is deleted and its documents stay.
 async function handleSetClientArchived(
-  ctx: ClientContext,
+  ctx: RecordContext,
   request: Request,
   payload: Record<string, unknown>,
 ): Promise<Response> {
@@ -279,7 +251,7 @@ async function handleSetClientArchived(
 }
 
 async function handleUpdateClient(
-  ctx: ClientContext,
+  ctx: RecordContext,
   request: Request,
   payload: Record<string, unknown>,
 ): Promise<Response> {
@@ -332,7 +304,7 @@ async function removeStored(serviceClient: ServiceClient, bucket: string, paths:
 // Deleting outright is for global admins only; everyone else archives. Its
 // engagements and every file under it go with it.
 async function handleDeleteClient(
-  ctx: ClientContext,
+  ctx: RecordContext,
   request: Request,
   payload: Record<string, unknown>,
 ): Promise<Response> {
@@ -343,9 +315,11 @@ async function handleDeleteClient(
     return jsonResponse({ error: "Invalid clientId." }, request, 400);
   }
 
-  const { data: client, error: clientError } = await ctx.serviceClient.from("clients").select("name, team_id").eq("id", clientId).maybeSingle();
+  const { data: client, error: clientError } = await ctx.serviceClient.from("clients").select("name, team_id, on_hold").eq("id", clientId).maybeSingle();
   if (clientError) return internalError(request, clientError, "read client");
   if (!client) return jsonResponse({ error: "Client not found." }, request, 404);
+  // A hold keeps everything under it, so the client stays too.
+  if (client.on_hold) return jsonResponse({ error: "This client is on hold, so it can't be deleted. Archive it instead." }, request, 400);
 
   // The rows cascade with the client but the storage objects don't. Paged,
   // because an unranged read stops at 1,000 and the rest would be left in storage.
@@ -353,12 +327,18 @@ async function handleDeleteClient(
   const documents = await selectAllRows(() =>
     ctx.serviceClient.from("client_documents").select(FILE_COLUMNS).eq("client_id", clientId).order("id")
   );
-  const engagementRows = await selectAllRows(() => ctx.serviceClient.from("engagements").select("id").eq("client_id", clientId).order("id"));
+  const engagementRows = await selectAllRows(() => ctx.serviceClient.from("engagements").select("id, on_hold").eq("client_id", clientId).order("id"));
   const engagementDocuments = await selectForIds(engagementRows.data.map((e) => String(e.id)), (chunk) =>
     ctx.serviceClient.from("engagement_documents").select(FILE_COLUMNS).in("engagement_id", chunk).order("id")
   );
   const readError = documents.error ?? engagementRows.error ?? engagementDocuments.error;
   if (readError) return internalError(request, readError, "read client files");
+  const heldEngagements = engagementRows.data.filter((e) => e.on_hold === true).length;
+  if (heldEngagements > 0) {
+    return jsonResponse({
+      error: `${heldEngagements} of this client's ${heldEngagements === 1 ? "engagements is" : "engagements are"} on hold, so it can't be deleted. Archive it instead.`,
+    }, request, 400);
+  }
 
   // A held or retained file keeps its client: the database would refuse the
   // delete anyway, so say why first.
@@ -393,7 +373,7 @@ async function handleDeleteClient(
 // can be with. Changing them is changing the client, so they need what an
 // update needs, and an archived client's stay as they were.
 async function handleSaveEntity(
-  ctx: ClientContext,
+  ctx: RecordContext,
   request: Request,
   payload: Record<string, unknown>,
 ): Promise<Response> {
@@ -409,41 +389,11 @@ async function handleSaveEntity(
   return jsonResponse(result.body, request, result.status);
 }
 
-// Client documents, through the shared handlers. Read needs Clients read and
-// a client the caller sees (the list and links also need Documents read, and
-// follow its Own); write needs Clients write and Can edit on it. At
-// Own the client must be one the caller created, checked here because a
-// delete names only the document.
-function clientDocumentConfig(ctx: ClientContext): DocumentEntityConfig {
-  return {
-    table: "client_documents",
-    idColumn: "client_id",
-    bucket: "client-documents",
-    entityLabel: "client",
-    record: "client",
-    checkAccess: async (clientId, intent) => {
-      const refused = await clientRefusal(ctx, clientId, intent);
-      if (refused) return refused;
-      const { data, error } = await ctx.serviceClient.from("clients").select("archived_at").eq("id", clientId).maybeSingle();
-      if (error) {
-        console.error("client document access:", error.message);
-        return { error: "Unable to read the client.", status: 500 };
-      }
-      if (!data) return { error: "Client not found.", status: 404 };
-      // An archived client's files are kept and readable, not added to.
-      if (intent === "write" && data.archived_at) {
-        return { error: "Restore the client before changing its files.", status: 400 };
-      }
-      return null;
-    },
-  };
-}
-
 // One table binds each mutation to its permission.
 // Every mutation here touches the Clients entity.
 const MUTATIONS: Record<string, {
   permission: AccessAction;
-  run: (ctx: ClientContext, request: Request, payload: Record<string, unknown>) => Promise<Response>;
+  run: (ctx: RecordContext, request: Request, payload: Record<string, unknown>) => Promise<Response>;
 }> = {
   create:       { permission: "write",  run: handleCreateClient },
   set_archived: { permission: "write",  run: handleSetClientArchived },
@@ -491,7 +441,7 @@ Deno.serve((request) =>
       if (!allowed) return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
     }
 
-  const ctx: ClientContext = {
+  const ctx: RecordContext = {
     serviceClient,
     callerId,
     teams: await callerTeams(serviceClient, callerId),

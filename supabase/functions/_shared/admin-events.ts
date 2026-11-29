@@ -36,6 +36,9 @@ export const ADMIN_EVENTS = [
   "setting_saved",
   "setting_deleted",
   "client_deleted",
+  // A hold on a whole client or engagement.
+  "place_hold_set",
+  "place_hold_lifted",
 ] as const;
 export type AdminEvent = (typeof ADMIN_EVENTS)[number];
 

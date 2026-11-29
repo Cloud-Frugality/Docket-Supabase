@@ -7,6 +7,7 @@ export const DOCUMENT_EVENTS = [
   "opened",
   "details_changed",
   "moved",
+  "copied",
   "submitted",
   "approval_recorded",
   "approved",

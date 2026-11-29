@@ -15,12 +15,12 @@ import { inspectFile, parseChecksOff } from "./file-inspection.ts";
 import { buildDisplayNameMap } from "./display-names.ts";
 import { callerLevel, callerTeams, LEVEL_ALL, LEVEL_OWN, requirePermission } from "./permissions.ts";
 import { fileNameClash, legacyMetadata, parseDocumentMetadata, removalRefusal, SAME_FILE_NAME, type DocumentRecord } from "./document-rules.ts";
-import { retentionRefusal } from "./file-approval.ts";
+import { placeHoldRefusal, retentionRefusal } from "./file-approval.ts";
 import { allowedDocumentTypes } from "./document-categories.ts";
 import { appToday } from "./app-date.ts";
 import { loadOrgLocale } from "./organisation-locale.ts";
 import type { ServiceClient } from "./service-client.ts";
-import { applyOwnScope, fileCanEdit, fileSeen, loadReach, placeFor, registerFor } from "./document-access-load.ts";
+import { applyOwnScope, fileCanEdit, fileSeen, loadReach, placeFor, placeHold, registerFor } from "./document-access-load.ts";
 import { VIEW_ONLY, type Reach } from "./document-access.ts";
 import { selectAllRows } from "./paging.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
@@ -98,6 +98,12 @@ async function orgToday(serviceClient: ServiceClient): Promise<string> {
 
 const heldOrRetained = (row: Record<string, unknown>, today: string) =>
   retentionRefusal({ onHold: row.on_hold === true, retainUntil: typeof row.retain_until === "string" ? row.retain_until : null }, today);
+
+/** Why a hold on the file's client or engagement keeps it, or null. A feature request's files have no holds. */
+async function heldByPlace(serviceClient: ServiceClient, cfg: Pick<DocumentEntityConfig, "record">, entityId: string): Promise<string | null> {
+  if (cfg.record === "feature_request") return null;
+  return placeHoldRefusal(await placeHold(serviceClient, cfg.record, entityId));
+}
 
 type DocumentRow = Record<string, unknown> & {
   id: string;
@@ -227,6 +233,12 @@ export async function handleListDocuments(
     documentsDeleteLevel(ctx),
     orgToday(ctx.serviceClient),
   ]);
+  let placeHeld: string | null;
+  try {
+    placeHeld = await heldByPlace(ctx.serviceClient, cfg, entityId);
+  } catch (holdError) {
+    return internalError(request, holdError, `read ${cfg.entityLabel} hold`);
+  }
   const now = new Date();
 
   return jsonResponse(
@@ -235,7 +247,7 @@ export async function handleListDocuments(
         // A hold or a retention period comes first: nobody removes those.
         const refusal = row.archived_at
           ? null
-          : heldOrRetained(row, today) ?? removalRefusal({
+          : placeHeld ?? heldOrRetained(row, today) ?? removalRefusal({
             status: row.status,
             uploadedBy: row.uploaded_by,
             callerId: ctx.callerId,
@@ -687,7 +699,13 @@ export async function handleDeleteDocument(
   const viewOnly = await fileEditRefusal(ctx, cfg, doc);
   if (viewOnly) return jsonResponse({ error: viewOnly.error }, request, viewOnly.status);
 
-  const refusal = heldOrRetained(doc, await orgToday(serviceClient)) ?? removalRefusal({
+  let placeHeld: string | null;
+  try {
+    placeHeld = await heldByPlace(serviceClient, cfg, String(doc[cfg.idColumn]));
+  } catch (holdError) {
+    return internalError(request, holdError, `read ${cfg.entityLabel} hold`);
+  }
+  const refusal = placeHeld ?? heldOrRetained(doc, await orgToday(serviceClient)) ?? removalRefusal({
     status: doc.status,
     uploadedBy: doc.uploaded_by,
     callerId,
@@ -784,7 +802,12 @@ export async function handlePurgeDocument(
   if (viewOnly) return jsonResponse({ error: viewOnly.error }, request, viewOnly.status);
 
   // A file removed before its hold or approval can still be held or retained.
-  const held = heldOrRetained(doc, await orgToday(ctx.serviceClient));
+  let held: string | null;
+  try {
+    held = await heldByPlace(ctx.serviceClient, cfg, String(doc[cfg.idColumn])) ?? heldOrRetained(doc, await orgToday(ctx.serviceClient));
+  } catch (holdError) {
+    return internalError(request, holdError, `read ${cfg.entityLabel} hold`);
+  }
   if (held) return jsonResponse({ error: held }, request, 403);
 
   const { error: deleteError } = await ctx.serviceClient.from(cfg.table).delete().eq("id", documentId);

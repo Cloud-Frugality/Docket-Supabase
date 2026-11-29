@@ -4,16 +4,15 @@ import type { ServiceClient } from "../_shared/service-client.ts";
 import { isUuid } from "../_shared/validation.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import {
-  type CallerTeams,
   duplicateNameError,
   engagementArchiveError,
   engagementInputError,
   normalizeEngagementStatus,
 } from "../_shared/engagement-rules.ts";
-import { engagementsFor, placeFor, teamParam } from "../_shared/document-access-load.ts";
-import { placeRefusal } from "../_shared/document-access.ts";
+import { engagementsFor, teamParam } from "../_shared/document-access-load.ts";
+import { engagementDocumentConfig, getEngagement, recordPlaceError, type RecordContext } from "../_shared/record-documents.ts";
 import { selectAllRows } from "../_shared/paging.ts";
-import { type DocumentEntityConfig, handleDeleteDocument as sharedDeleteDocument, handleDocumentUploadUrl as sharedDocumentUploadUrl, handleDocumentUrl as sharedDocumentUrl, handleListDocuments as sharedListDocuments, handlePurgeDocument as sharedPurgeDocument, handleRegisterDocument as sharedRegisterDocument, handleRestoreDocument as sharedRestoreDocument, handleUpdateDocument as sharedUpdateDocument } from "../_shared/document-handlers.ts";
+import { handleDeleteDocument as sharedDeleteDocument, handleDocumentUploadUrl as sharedDocumentUploadUrl, handleDocumentUrl as sharedDocumentUrl, handleListDocuments as sharedListDocuments, handlePurgeDocument as sharedPurgeDocument, handleRegisterDocument as sharedRegisterDocument, handleRestoreDocument as sharedRestoreDocument, handleUpdateDocument as sharedUpdateDocument } from "../_shared/document-handlers.ts";
 import { callerTeams, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
 import { RATE_LIMIT_RESPONSE, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { isLiveEntityOf } from "../_shared/legal-entities.ts";
@@ -28,48 +27,6 @@ import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.
 // is created under a client the caller has Can edit on, changed with Can edit
 // on it, and archived only by its team admins. Own on Engagements means
 // engagements a team of yours owns.
-
-type EngagementContext = {
-  serviceClient: ServiceClient;
-  callerId: string;
-  teams: CallerTeams;
-  /** Set at Own level: only engagements a team of the caller's owns. */
-  ownOnly?: boolean;
-};
-
-type EngagementRow = {
-  id: string;
-  clientId: string;
-  teamId: string;
-  isArchived: boolean;
-  clientArchived: boolean;
-};
-
-async function getEngagement(
-  serviceClient: ServiceClient,
-  engagementId: string,
-): Promise<EngagementRow | { error: string; statusCode: number }> {
-  const { data, error } = await serviceClient
-    .from("engagements")
-    .select("id, client_id, team_id, archived_at, clients!inner(archived_at)")
-    .eq("id", engagementId)
-    .maybeSingle();
-  if (error) {
-    // Log the real failure server-side; Postgres error text leaks schema detail
-    // and mustn't reach the browser.
-    console.error(`getEngagement: ${error.message}`);
-    return { error: "Unable to load the engagement.", statusCode: 500 };
-  }
-  if (!data) return { error: "Engagement not found.", statusCode: 404 };
-  const client = data.clients as unknown as { archived_at: string | null };
-  return {
-    id: String(data.id),
-    clientId: String(data.client_id),
-    teamId: String(data.team_id),
-    isArchived: data.archived_at !== null,
-    clientArchived: client.archived_at !== null,
-  };
-}
 
 /** The client and type an engagement points at exist and are usable; else
  *  the refusal message. A new engagement also needs its client's team active.
@@ -95,16 +52,6 @@ async function referencesError(
     return { error: "That client's team is inactive.", statusCode: 400 };
   }
   return { teamId: String(client.data.team_id) };
-}
-
-/** Why the caller can't use this client or engagement, or null. */
-async function placeError(ctx: EngagementContext, kind: "client" | "engagement", id: string, intent: "read" | "write") {
-  try {
-    return placeRefusal(await placeFor(ctx.serviceClient, ctx.callerId, kind, id), intent, kind);
-  } catch (error) {
-    console.error("engagement access:", (error as { message?: string }).message ?? error);
-    return { status: 500, error: `Unable to read the ${kind}.` };
-  }
 }
 
 /** Why this type can't be used by this team, or null. Nothing listed for a
@@ -157,7 +104,7 @@ function fieldsFrom(payload: Record<string, unknown>) {
   };
 }
 
-async function handleListEngagements(ctx: EngagementContext, request: Request, url: URL): Promise<Response> {
+async function handleListEngagements(ctx: RecordContext, request: Request, url: URL): Promise<Response> {
   const { serviceClient } = ctx;
 
   const clientId = url.searchParams.get("clientId") ?? "";
@@ -175,7 +122,7 @@ async function handleListEngagements(ctx: EngagementContext, request: Request, u
     let query = engagementsFor(
       serviceClient,
       ctx.callerId,
-      "id, client_id, name, status, start_date, end_date, country_code, reference, description, created_at, created_by, engagement_type_id, team_id, restricted, engagement_types!inner(name), teams!inner(name), clients!inner(archived_at), our_entity_id, client_entity_id, our:legal_entities!engagements_our_entity_id_fkey(registered_name), theirs:legal_entities!engagements_client_entity_id_fkey(registered_name)",
+      "id, client_id, name, status, start_date, end_date, country_code, reference, description, created_at, created_by, engagement_type_id, team_id, restricted, on_hold, engagement_types!inner(name), teams!inner(name), clients!inner(archived_at), our_entity_id, client_entity_id, our:legal_entities!engagements_our_entity_id_fkey(registered_name), theirs:legal_entities!engagements_client_entity_id_fkey(registered_name)",
     )
       // Archived engagements are history, never listed.
       .is("archived_at", null);
@@ -212,6 +159,7 @@ async function handleListEngagements(ctx: EngagementContext, request: Request, u
       teamId: str(e.team_id),
       teamName: str((e.teams as { name?: unknown } | null)?.name),
       restricted: e.restricted === true,
+      onHold: e.on_hold === true,
       // Null: the team's default (ours) and the client's default (theirs).
       ourEntityId: typeof e.our_entity_id === "string" ? e.our_entity_id : null,
       ourEntityName: str((e.our as { registered_name?: unknown } | null)?.registered_name),
@@ -229,7 +177,7 @@ async function handleListEngagements(ctx: EngagementContext, request: Request, u
 }
 
 async function handleCreateEngagement(
-  ctx: EngagementContext,
+  ctx: RecordContext,
   request: Request,
   payload: Record<string, unknown>,
 ): Promise<Response> {
@@ -258,7 +206,7 @@ async function handleCreateEngagement(
   const inputError = engagementInputError(fields);
   if (inputError) return jsonResponse({ error: inputError }, request, 400);
   // Adding an engagement changes its client, so it needs Can edit there.
-  const refused = await placeError(ctx, "client", clientId, "write");
+  const refused = await recordPlaceError(ctx, "client", clientId, "write");
   if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
   const refs = await referencesError(serviceClient, { clientId, ...fields }, true);
   if ("error" in refs) return jsonResponse({ error: refs.error }, request, refs.statusCode);
@@ -319,7 +267,7 @@ async function handleCreateEngagement(
 }
 
 async function handleUpdateEngagement(
-  ctx: EngagementContext,
+  ctx: RecordContext,
   request: Request,
   payload: Record<string, unknown>,
 ): Promise<Response> {
@@ -351,7 +299,7 @@ async function handleUpdateEngagement(
   if ("error" in existing) return jsonResponse({ error: existing.error }, request, existing.statusCode);
   if (existing.isArchived) return jsonResponse({ error: "Cannot modify an archived engagement." }, request, 400);
 
-  const refused = await placeError(ctx, "engagement", engagementId, "write");
+  const refused = await recordPlaceError(ctx, "engagement", engagementId, "write");
   if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
   const refs = await referencesError(serviceClient, { clientId: existing.clientId, ...fields }, false);
   if ("error" in refs) return jsonResponse({ error: refs.error }, request, refs.statusCode);
@@ -395,7 +343,7 @@ async function handleUpdateEngagement(
 // DELETE archives, never erases: an archived engagement leaves every list but
 // keeps its files and history. The owning team's admins do it.
 async function handleDeleteEngagement(
-  ctx: EngagementContext,
+  ctx: RecordContext,
   request: Request,
   payload: Record<string, unknown>,
 ): Promise<Response> {
@@ -404,7 +352,7 @@ async function handleDeleteEngagement(
     return jsonResponse({ error: "Invalid engagementId." }, request, 400);
   }
 
-  const refused = await placeError(ctx, "engagement", engagementId, "read");
+  const refused = await recordPlaceError(ctx, "engagement", engagementId, "read");
   if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
   const existing = await getEngagement(ctx.serviceClient, engagementId);
   if ("error" in existing) return jsonResponse({ error: existing.error }, request, existing.statusCode);
@@ -421,40 +369,8 @@ async function handleDeleteEngagement(
   return jsonResponse({ message: "Engagement deleted." }, request);
 }
 
-// Engagement documents
-// Bytes go to a private bucket and the browser never touches storage
-// directly, so every read is a short-lived signed URL minted after the
-// permission check.
-const DOCUMENT_BUCKET = "engagement-documents";
 
-// Through the shared handlers in _shared/document-handlers.ts.
-function engagementDocumentConfig(ctx: EngagementContext): DocumentEntityConfig {
-  return {
-    table: "engagement_documents",
-    idColumn: "engagement_id",
-    bucket: DOCUMENT_BUCKET,
-    entityLabel: "engagement",
-    record: "engagement",
-    checkAccess: async (engagementId, intent) => {
-      if (!isUuid(engagementId)) return { error: "Invalid engagementId.", status: 400 };
-      const refused = await placeError(ctx, "engagement", engagementId, intent);
-      if (refused) return refused;
-      const engagement = await getEngagement(ctx.serviceClient, engagementId);
-      if ("error" in engagement) return { error: engagement.error, status: engagement.statusCode };
-      // At Own, an engagement's files follow the engagement: a team of yours.
-      if (ctx.ownOnly && !ctx.teams.teamIds.includes(engagement.teamId)) {
-        return { error: "That engagement is not one of your teams'.", status: 403 };
-      }
-      if (intent === "write") {
-        if (engagement.isArchived) return { error: "Cannot modify an archived engagement.", status: 400 };
-        if (engagement.clientArchived) return { error: "Restore the client before changing its files.", status: 400 };
-      }
-      return null;
-    },
-  };
-}
-
-type MutationRun = (ctx: EngagementContext, request: Request, payload: Record<string, unknown>) => Promise<Response>;
+type MutationRun = (ctx: RecordContext, request: Request, payload: Record<string, unknown>) => Promise<Response>;
 
 // One table binds each mutation to its permission.
 const MUTATIONS: Record<string, { permission: AccessAction; run: MutationRun }> = {
@@ -496,7 +412,7 @@ const MUTATIONS: Record<string, { permission: AccessAction; run: MutationRun }> 
 
 Deno.serve((request) =>
   withAuthorizedCaller(request, async ({ request, serviceClient, callerId }) => {
-  const ctx: EngagementContext = {
+  const ctx: RecordContext = {
     serviceClient,
     callerId,
     teams: await callerTeams(serviceClient, callerId),

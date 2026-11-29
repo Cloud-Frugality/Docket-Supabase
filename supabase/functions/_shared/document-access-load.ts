@@ -19,6 +19,22 @@ export function registerFor(serviceClient: ServiceClient, callerId: string, colu
   return serviceClient.rpc("register_for", { p_user: callerId }, options).select(columns);
 }
 
+/** The same, for one folder and every folder inside it. */
+export function registerUnder(serviceClient: ServiceClient, callerId: string, folderId: string, columns: string, options?: Record<string, unknown>): Query {
+  return serviceClient.rpc("register_under", { p_user: callerId, p_folder: folderId }, options).select(columns);
+}
+
+/**
+ * Where each folder sits: its names from the top down, ending with its own,
+ * through the folders the caller sees. Throws on a read error.
+ */
+export async function folderPaths(serviceClient: ServiceClient, callerId: string, folderIds: readonly string[]): Promise<Map<string, string[]>> {
+  if (folderIds.length === 0) return new Map();
+  const { data, error } = await serviceClient.rpc("folder_paths_for", { p_user: callerId, p_folders: folderIds });
+  if (error) throw error;
+  return new Map(((data ?? []) as Row[]).map((f) => [String(f.id), Array.isArray(f.path) ? f.path.map(String) : []]));
+}
+
 /** The clients the caller sees, as rows of the clients table. */
 export function clientsFor(serviceClient: ServiceClient, callerId: string, columns: string): Query {
   return serviceClient.rpc("clients_for", { p_user: callerId }).select(columns);
@@ -166,4 +182,19 @@ export async function fileCanEdit(serviceClient: ServiceClient, callerId: string
   const { data, error } = await serviceClient.rpc("file_can_edit", { p_user: callerId, p_record: record, p_family: familyId });
   if (error) throw error;
   return data === true;
+}
+
+/**
+ * Whether the client or engagement a file is on is on hold. An engagement's
+ * file is held by its client's hold too. Throws on a read error.
+ */
+export async function placeHold(serviceClient: ServiceClient, record: string, recordId: string): Promise<{ client: boolean; engagement: boolean }> {
+  if (record === "client") {
+    const { data, error } = await serviceClient.from("clients").select("on_hold").eq("id", recordId).maybeSingle();
+    if (error) throw error;
+    return { client: data?.on_hold === true, engagement: false };
+  }
+  const { data, error } = await serviceClient.from("engagements").select("on_hold, clients(on_hold)").eq("id", recordId).maybeSingle();
+  if (error) throw error;
+  return { client: (data?.clients as Row | null)?.on_hold === true, engagement: data?.on_hold === true };
 }
