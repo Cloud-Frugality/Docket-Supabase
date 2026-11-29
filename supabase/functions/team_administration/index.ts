@@ -5,7 +5,7 @@ import type { ServiceClient } from "../_shared/service-client.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { isCountryCode, isUniqueViolation, isUuid, MAX_NAME, overMaxLength } from "../_shared/validation.ts";
 import { LEVEL_ALL, LEVEL_OWN, callerLevel, callerTeams } from "../_shared/permissions.ts";
-import { applyOwnScope, engagementsFor, loadReach, placeFor, registerFor, teamParam } from "../_shared/document-access-load.ts";
+import { engagementsFor, placeFor, teamParam } from "../_shared/document-access-load.ts";
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { CURRENCIES, DATE_FORMATS, TIME_ZONES } from "../_shared/vocabularies.ts";
 import { deleteEntity, isLiveEntityOf, listEntities, saveEntity } from "../_shared/legal-entities.ts";
@@ -279,15 +279,14 @@ Deno.serve((request) =>
       const counts = new Map<string, number>();
       const documentsRead = await callerLevel(serviceClient, callerId, "Documents", "read");
       if (documentsRead > 0) {
-        const reach = documentsRead === LEVEL_OWN ? await loadReach(serviceClient, callerId, await callerTeams(serviceClient, callerId)) : null;
-        const { data: uses, error: useErr } = await selectAllRows(() => {
-          let q = registerFor(serviceClient, callerId, "id, record, document_type");
-          if (reach) q = applyOwnScope(q, callerId, reach);
-          if (teamId) q = q.eq("team_id", teamId);
-          return q.order("record").order("id");
+        // Every version the caller sees (at Own, what Own shows them), counted in SQL.
+        const { data: uses, error: useErr } = await serviceClient.rpc("document_category_counts", {
+          p_user: callerId,
+          p_team: teamId,
+          p_own: documentsRead === LEVEL_OWN,
         });
         if (useErr) return internalError(request, useErr, "category use");
-        for (const u of uses) counts.set(String(u.document_type), (counts.get(String(u.document_type)) ?? 0) + 1);
+        for (const u of (uses ?? []) as Record<string, unknown>[]) counts.set(String(u.document_type), Number(u.files ?? 0));
       }
       const [typeLinks, unitLinks] = await Promise.all([
         selectAllRows(() => serviceClient.from("document_category_engagement_types").select("category_id, engagement_type_id").order("category_id").order("engagement_type_id")),
@@ -1163,11 +1162,9 @@ Deno.serve((request) =>
     if (readErr) return internalError(request, readErr, "category read");
     if (!category) return jsonResponse({ error: "Category not found." }, request, 404);
     // Files hold their type by name, so they are counted rather than left to a foreign key.
-    for (const table of ["engagement_documents", "client_documents"]) {
-      const { count, error } = await serviceClient.from(table).select("id", { count: "exact", head: true }).eq("document_type", category.name);
-      if (error) return internalError(request, error, "category use");
-      if ((count ?? 0) > 0) return jsonResponse({ error: "This category is in use. Switch it off instead." }, request, 409);
-    }
+    const { count, error: useErr } = await serviceClient.from("file_versions").select("id", { count: "exact", head: true }).eq("document_type", category.name);
+    if (useErr) return internalError(request, useErr, "category use");
+    if ((count ?? 0) > 0) return jsonResponse({ error: "This category is in use. Switch it off instead." }, request, 409);
     const { error } = await serviceClient.from("document_categories").delete().eq("id", categoryId);
     if (error) return internalError(request, error, "category delete");
     await history({ action: "setting_deleted", targetKind: "document_category", targetId: categoryId, detail: { name: category.name } });

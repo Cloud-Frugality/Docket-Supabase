@@ -3,7 +3,6 @@
 import { DOCUMENT_STATUSES } from "./document-rules.ts";
 import { APPROVAL_STATES } from "./file-approval.ts";
 import { isUuid } from "./validation.ts";
-import { zoneDayStart } from "./app-date.ts";
 
 const RECORDS = ["client", "engagement"];
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -82,22 +81,6 @@ export function parseListFilters(params: URLSearchParams): ListFilters | { error
   };
 }
 
-/**
- * The days as stretches of time, each from the start of a day to the start of
- * the day after its last, in UTC. Days that follow one another make one
- * stretch. `days` is sorted, as parseListFilters leaves it.
- */
-export function dayRanges(days: readonly string[], timeZone: string): { from: string; to: string }[] {
-  const next = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
-  const runs: { first: string; last: string }[] = [];
-  for (const day of days) {
-    const run = runs[runs.length - 1];
-    if (run && next(run.last) === day) run.last = day;
-    else runs.push({ first: day, last: day });
-  }
-  return runs.map((run) => ({ from: zoneDayStart(run.first, timeZone), to: zoneDayStart(next(run.last), timeZone) }));
-}
-
 // Each column the list sorts by, and the register column behind it.
 const SORT_COLUMNS: Record<string, string> = {
   name: "file_name",
@@ -136,62 +119,47 @@ const VALUE_COLUMNS: Record<string, keyof ListFilters> = {
 
 export const isValueColumn = (column: string) => Object.hasOwn(VALUE_COLUMNS, column);
 
-/** Who is asking for a column's values, as the list knows them. */
-export interface ValueScope {
-  callerId: string;
+/** Who is asking, as a list knows them. */
+export interface ListScope {
   /** The recycle bin rather than the live files. */
   removed: boolean;
-  ownUploader: string | null;
+  /** Documents Own: only files they started, and what they are added to or shared. */
+  own: boolean;
+  /** The bin at Own: only versions this person uploaded. */
+  uploader: string | null;
   teamId: string | null;
-  reach: {
-    clientIds: ReadonlySet<string>;
-    engagementIds: ReadonlySet<string>;
-    folderIds: ReadonlySet<string>;
-    familyIds: ReadonlySet<string>;
-  };
   timeZone: string;
   today: string;
 }
 
 /**
- * What register_column_values is called with: the list's filters without the
+ * What the SQL list functions (list_documents and its neighbours, through
+ * private.document_where) are given: the filters and who is asking, as one
+ * object. The one place a list's filters are put to the database.
+ */
+export function listArgs(filters: ListFilters, scope: ListScope): Record<string, unknown> {
+  return {
+    removed: scope.removed,
+    own: scope.own,
+    uploader: scope.uploader,
+    teamId: scope.teamId,
+    timeZone: scope.timeZone,
+    today: scope.today,
+    ...filters,
+  };
+}
+
+/**
+ * What document_column_values is called with: the list's filters without the
  * one on the column itself, so its other values stay on offer. One more than
  * the cap is asked for, to know whether there are more.
  */
-export function columnValueArgs(column: string, filters: ListFilters, scope: ValueScope): Record<string, unknown> {
-  const f: ListFilters = { ...filters, [VALUE_COLUMNS[column]]: [] };
+export function columnValueArgs(column: string, filters: ListFilters, callerId: string, scope: ListScope): Record<string, unknown> {
   return {
-    p_user: scope.callerId,
+    p_user: callerId,
+    p_args: listArgs({ ...filters, [VALUE_COLUMNS[column]]: [] }, scope),
     p_column: column,
-    p_time_zone: scope.timeZone,
-    p_today: scope.today,
     p_limit: MAX_COLUMN_VALUES + 1,
-    p_removed: scope.removed,
-    p_own: scope.ownUploader,
-    p_shared: f.shared,
-    p_team: scope.teamId,
-    p_reach_clients: [...scope.reach.clientIds],
-    p_reach_engagements: [...scope.reach.engagementIds],
-    p_reach_folders: [...scope.reach.folderIds],
-    p_reach_families: [...scope.reach.familyIds],
-    p_records: f.records,
-    p_types: f.types,
-    p_statuses: f.statuses,
-    p_approval_states: f.approvalStates,
-    p_kept: f.kept,
-    p_due: f.due,
-    p_client_ids: f.clientIds,
-    p_record_ids: f.recordIds,
-    p_folder: f.folderId,
-    p_under: f.under,
-    p_direct: f.direct,
-    p_work_types: f.workTypes,
-    p_uploader_ids: f.uploaderIds,
-    p_removed_by_ids: f.removedByIds,
-    p_search: f.search,
-    p_name_contains: f.nameContains,
-    p_effective: f.effective,
-    p_created_on: f.createdOn,
   };
 }
 

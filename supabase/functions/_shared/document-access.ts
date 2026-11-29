@@ -1,6 +1,6 @@
 // Who may lock an item, add people to it and share it, and what someone at
-// Documents Own reaches. Who SEES what is decided in SQL (register_for and
-// places_for); this is the rest. Import-free, so the tests run this file.
+// Documents Own reaches. Who SEES what is decided in SQL (private.sees, behind
+// register_for, places_for and the lists); this is the rest. Import-free, so the tests run this file.
 
 export const ACCESS_KINDS = ["client", "engagement", "folder", "file"] as const;
 export type AccessKind = (typeof ACCESS_KINDS)[number];
@@ -101,60 +101,12 @@ export function accessSummary(restricted: boolean, people: number): string {
 }
 
 /**
- * What the caller reaches by being added to an item or having it shared with
- * them (unexpired). Folders include every folder inside one.
+ * Whether a file or place is in what the caller reaches by being added or
+ * shared (unexpired): its path, from the client down to itself, names one of
+ * them. `reachIds` comes from the caller's context.
  */
-export interface Reach {
-  clientIds: ReadonlySet<string>;
-  engagementIds: ReadonlySet<string>;
-  folderIds: ReadonlySet<string>;
-  familyIds: ReadonlySet<string>;
-}
-
-/** The folders named and every folder inside one of them. */
-export function foldersWithin(
-  folders: readonly { id: string; parentId: string | null }[],
-  roots: ReadonlySet<string>,
-): Set<string> {
-  const within = new Set(roots);
-  // Each pass takes in the next level down; it stops when a pass adds nothing.
-  let grew = within.size > 0;
-  while (grew) {
-    grew = false;
-    for (const folder of folders) {
-      if (folder.parentId !== null && within.has(folder.parentId) && !within.has(folder.id)) {
-        within.add(folder.id);
-        grew = true;
-      }
-    }
-  }
-  return within;
-}
-
-/**
- * The register rows the caller reaches, as the parts of a PostgREST or(). A
- * client covers its engagements' files too, since they carry its client_id.
- */
-export function reachParts(reach: Reach): string[] {
-  const part = (column: string, ids: ReadonlySet<string>) => (ids.size > 0 ? [`${column}.in.(${[...ids].join(",")})`] : []);
-  return [
-    ...part("client_id", reach.clientIds),
-    ...part("record_id", reach.engagementIds),
-    ...part("folder_id", reach.folderIds),
-    ...part("family_id", reach.familyIds),
-  ];
-}
-
-/** Whether one register row is in what the caller reaches. */
-export function rowInReach(row: Record<string, unknown>, reach: Reach): boolean {
-  const has = (ids: ReadonlySet<string>, value: unknown) => typeof value === "string" && ids.has(value);
-  return has(reach.clientIds, row.client_id) || has(reach.engagementIds, row.record_id) ||
-    has(reach.folderIds, row.folder_id) || has(reach.familyIds, row.family_id);
-}
-
-/** The Documents Own filter: files I uploaded, and what I reach. */
-export function ownScopeFilter(uploaderId: string, reach: Reach): string {
-  return [`uploaded_by.eq.${uploaderId}`, ...reachParts(reach)].join(",");
+export function pathInReach(path: unknown, reachIds: readonly string[]): boolean {
+  return Array.isArray(path) && path.some((id) => reachIds.includes(String(id)));
 }
 
 /**

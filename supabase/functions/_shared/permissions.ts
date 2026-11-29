@@ -76,24 +76,66 @@ export function isOwnRecord(
   return !!createdBy && createdBy === callerId;
 }
 
-/** The caller's level for (entity, action) in one round trip: the
- *  `caller_permission_levels` SQL function does the join and the max.
- *  Fails closed: no roles, disabled roles, an RPC error or a bad row all mean
- *  level 0. */
+/** What every request asks about its caller, read in one round trip (the
+ *  `caller_context` SQL function): their level on each entity, their teams,
+ *  the organisation's settings and what they are added to or shared. */
+export interface CallerContext {
+  globalAdmin: boolean;
+  teams: { teamId: string; role: string }[];
+  levels: Record<string, PermissionRow>;
+  organisation: Record<string, unknown> | null;
+  /** The clients, engagements, folders and files the caller is added to, and the ones shared with them that have not run out. */
+  reachIds: string[];
+}
+
+/** How long a caller's context is kept by this instance of the function. */
+export const CONTEXT_SECONDS = 30;
+const contexts = new Map<string, { until: number; context: CallerContext }>();
+
+/** Forgets every kept context, so the next read asks the database. For the tests. */
+export function forgetCallerContexts(): void {
+  contexts.clear();
+}
+
+/** The caller's context, kept for 30 seconds. Null when it can't be read; the callers fail closed. */
+export async function callerContext(serviceClient: Pick<ServiceClient, "rpc">, callerId: string): Promise<CallerContext | null> {
+  const kept = contexts.get(callerId);
+  if (kept && kept.until > Date.now()) return kept.context;
+  const { data, error } = await serviceClient.rpc("caller_context", { p_user: callerId });
+  if (error || !data || typeof data !== "object") {
+    // Visible in function logs; the caller just sees a denial (fail closed).
+    if (error) console.error("caller_context failed:", error.message ?? error);
+    return null;
+  }
+  const raw = data as Record<string, unknown>;
+  const levels: Record<string, PermissionRow> = {};
+  for (const [entity, value] of Object.entries((raw.levels ?? {}) as Record<string, Record<string, unknown>>)) {
+    levels[entity] = { read_level: Number(value?.read ?? 0), write_level: Number(value?.write ?? 0), delete_level: Number(value?.delete ?? 0) };
+  }
+  const access = (raw.access ?? {}) as Record<string, unknown>;
+  const ids = (value: unknown) => (Array.isArray(value) ? value.map(String) : []);
+  const context: CallerContext = {
+    globalAdmin: raw.globalAdmin === true,
+    teams: (Array.isArray(raw.teams) ? raw.teams : []).map((t: Record<string, unknown>) => ({ teamId: String(t.teamId), role: String(t.role) })),
+    levels,
+    organisation: raw.organisation && typeof raw.organisation === "object" ? raw.organisation as Record<string, unknown> : null,
+    reachIds: [...new Set([...ids(access.addedIds), ...ids(access.sharedIds)])],
+  };
+  contexts.set(callerId, { until: Date.now() + CONTEXT_SECONDS * 1000, context });
+  return context;
+}
+
+/** The caller's level for (entity, action), from their context. Fails closed:
+ *  no roles, disabled roles, a read error or a bad value all mean level 0. */
 export async function callerLevel(
   serviceClient: Pick<ServiceClient, "rpc">,
   callerId: string,
   entity: string,
   action: AccessAction,
 ): Promise<number> {
-  const { data, error } = await serviceClient
-    .rpc("caller_permission_levels", { p_user: callerId, p_entity: entity });
-  if (error) {
-    // Visible in function logs; the caller just sees a denial (fail closed).
-    console.error("caller_permission_levels failed:", error.message ?? error);
-    return 0;
-  }
-  return maxLevel((data ?? []) as PermissionRow[], action);
+  const context = await callerContext(serviceClient, callerId);
+  const row = context?.levels[entity];
+  return row ? maxLevel([row], action) : 0;
 }
 
 /** Who the caller is in the team structure. It lives here because every
@@ -109,24 +151,19 @@ export interface CallerTeams {
 
 /**
  * The caller's teams, for the team rules on top of the access roles. A global
- * admin is anyone with Users & Access Roles write. Fails closed: an unreadable
- * membership means no teams.
+ * admin is anyone with Users & Access Roles write at All. Fails closed: an
+ * unreadable context means no teams.
  */
 export async function callerTeams(
-  serviceClient: Pick<ServiceClient, "from" | "rpc">,
+  serviceClient: Pick<ServiceClient, "rpc">,
   callerId: string,
 ): Promise<CallerTeams> {
-  const [adminLevel, { data, error }] = await Promise.all([
-    callerLevel(serviceClient, callerId, "Users & Access Roles", "write"),
-    serviceClient.from("team_members").select("team_id, role").eq("user_id", callerId),
-  ]);
-  if (error) console.error("callerTeams failed:", error.message ?? error);
-  const rows = (error ? [] : (data ?? [])) as Array<{ team_id: unknown; role: unknown }>;
+  const context = await callerContext(serviceClient, callerId);
+  const teams = context?.teams ?? [];
   return {
-    // All, not Own: Own on this entity is refused when a role is saved, but a stray one must not make an admin.
-    globalAdmin: adminLevel >= LEVEL_ALL,
-    teamIds: rows.map((r) => String(r.team_id)),
-    adminTeamIds: rows.filter((r) => r.role === "team_admin").map((r) => String(r.team_id)),
+    globalAdmin: context?.globalAdmin === true,
+    teamIds: teams.map((t) => t.teamId),
+    adminTeamIds: teams.filter((t) => t.role === "team_admin").map((t) => t.teamId),
   };
 }
 

@@ -8,21 +8,21 @@ import { isPastTheEnd, selectAllRows } from "../_shared/paging.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { appToday } from "../_shared/app-date.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
-import { fileNameTaken, handleDeleteDocument, handlePurgeDocument, handleRestoreDocument, readCheckout, updateDocumentMetadata } from "../_shared/document-handlers.ts";
+import { clashOf, fileNameTaken, handleDeleteDocument, handlePurgeDocument, handleRestoreDocument, readCheckout, updateDocumentMetadata } from "../_shared/document-handlers.ts";
 import { checkInRefusal, checkoutCutoff, checkoutMarks, checkOutRefusal, liveCheckout, parseCheckoutNote } from "../_shared/document-checkout.ts";
 import { clientDocumentConfig, engagementDocumentConfig, type RecordContext } from "../_shared/record-documents.ts";
 import { documentStoragePath } from "../_shared/documents.ts";
 import {
   batchSummary,
   columnValueArgs,
-  dayRanges,
   isValueColumn,
+  listArgs,
   MAX_COLUMN_VALUES,
   parseBatch,
   parseListFilters,
   parseSort,
   type BatchAction,
-  type ListFilters,
+  type ListScope,
 } from "../_shared/document-list.ts";
 import { binScope, peopleOptions, SAME_FILE_NAME, type DocumentRecord } from "../_shared/document-rules.ts";
 import {
@@ -50,16 +50,12 @@ import {
   parseAccessPeople,
   parseAccessTarget,
   parseShareExpiry,
+  pathInReach,
   placeRefusal,
-  reachParts,
-  rowInReach,
   VIEW_ONLY,
   type AccessTarget,
-  type Reach,
 } from "../_shared/document-access.ts";
 import {
-  applyOwnScope,
-  applyShared,
   clientsFor,
   documentMarks,
   engagementsFor,
@@ -71,7 +67,6 @@ import {
   placeHold,
   placesFor,
   registerFor,
-  registerUnder,
   teamParam,
   type Place,
 } from "../_shared/document-access-load.ts";
@@ -87,8 +82,9 @@ import { leaveRefusal, mayFileOnClient, mayFileOnEngagement, moveTargets, moveTe
  * deciding it and putting it on hold, and who an item is locked to or shared
  * with. Read opens the page (at Own, the files you uploaded or reach, and any
  * waiting on your decision). Uploading, versions and removing stay on the
- * file's record. Reads page through register_for, the files the caller sees,
- * filtered and counted at the query.
+ * file's record. A list is one call to list_documents and its neighbours in
+ * SQL; one file or family is read through register_for. Both see only what
+ * the caller sees.
  */
 
 // The two records the register covers. Feature request files are product
@@ -101,14 +97,14 @@ const REGISTER: Record<string, {
   entityLabel: string;
 }> = {
   engagement: {
-    table: "engagement_documents",
+    table: "file_versions",
     idColumn: "engagement_id",
     bucket: "engagement-documents",
     record: "engagement",
     entityLabel: "engagement",
   },
   client: {
-    table: "client_documents",
+    table: "file_versions",
     idColumn: "client_id",
     bucket: "client-documents",
     record: "client",
@@ -118,19 +114,12 @@ const REGISTER: Record<string, {
 
 const ENTITY = "Documents";
 const MAX_PAGE = 200;
-const EXPIRING_DAYS = 60;
 const DASHBOARD_ROWS = 8;
 
 const REGISTER_COLUMNS =
-  "id, record, record_id, record_name, client_id, client_name, work_type, team_id, record_archived_at, file_name, content_type, size_bytes, uploaded_by, created_at, document_type, status, reference, effective_from, effective_to, note, family_id, version, version_count, is_latest, updated_at, updated_by, archived_at, archived_by, approval_state, submitted_by, submitted_at, decided_by, decided_for, decided_at, decision_comment, on_hold, retain_until, folder_id, custom, restricted";
+  "id, record, record_id, record_name, client_id, client_name, work_type, team_id, record_archived_at, file_name, content_type, size_bytes, uploaded_by, created_at, document_type, status, reference, effective_from, effective_to, note, family_id, version, version_count, is_latest, updated_at, updated_by, archived_at, archived_by, approval_state, submitted_by, submitted_at, decided_by, decided_for, decided_at, decision_comment, on_hold, retain_until, folder_id, custom, restricted, path, file_uploaded_by, access_by_admin, decided_for_group";
 
 type Row = Record<string, unknown>;
-
-function addDays(isoDate: string, days: number): string {
-  const d = new Date(`${isoDate}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
 
 const orgToday = async (serviceClient: ServiceClient) => appToday(new Date(), (await loadOrgLocale(serviceClient)).timeZone);
 
@@ -138,79 +127,26 @@ const orgToday = async (serviceClient: ServiceClient) => appToday(new Date(), (a
 interface Reader {
   serviceClient: ServiceClient;
   callerId: string;
-  /** Set at Documents Own: then only what they uploaded or reach. */
-  ownUploader: string | null;
-  reach: Reach;
+  /** At Documents Own: only files they started or reach. */
+  own: boolean;
+  /** In the recycle bin at Own: only the versions they uploaded. */
+  uploader: string | null;
+  /** The items they are added to or shared, from their context. */
+  reach: readonly string[];
   /** The one team a list is narrowed to, or null for every team. */
   teamId: string | null;
+}
+
+/** Who is asking, as the SQL lists take it. */
+function scopeOf(reader: Reader, removed: boolean, timeZone: string): ListScope {
+  return { removed, own: !removed && reader.own, uploader: removed ? reader.uploader : null, teamId: reader.teamId, timeZone, today: appToday(new Date(), timeZone) };
 }
 
 // deno-lint-ignore no-explicit-any
 const inTeam = (query: any, teamId: string | null) => (teamId ? query.eq("team_id", teamId) : query);
 
-// The SQL in register_column_values applies these same filters: change one and change the other.
-// deno-lint-ignore no-explicit-any
-function applyFilters(query: any, filters: ListFilters, reader: Reader, today: string, timeZone: string, removed = false) {
-  // The recycle bin lists what was removed; everything else the live, latest versions.
-  let q = removed ? query.not("archived_at", "is", null) : query.eq("is_latest", true);
-  // The bin is only ever your own removals; a share doesn't reach into it.
-  if (removed) q = reader.ownUploader ? q.eq("uploaded_by", reader.ownUploader) : q;
-  else q = applyOwnScope(q, reader.ownUploader, reader.reach);
-  // Shared with Me: what the caller is added to or shared, across every team.
-  if (filters.shared) q = applyShared(q, reader.reach) ?? q;
-  else q = inTeam(q, reader.teamId);
-
-  if (filters.records.length) q = q.in("record", filters.records);
-  if (filters.types.length) q = q.in("document_type", filters.types);
-  if (filters.statuses.length) q = q.in("status", filters.statuses);
-  if (filters.approvalStates.length) q = q.in("approval_state", filters.approvalStates);
-  // Kept: on hold, or still inside its retention period.
-  if (filters.kept) q = q.or(`on_hold.eq.true,retain_until.gt.${today}`);
-  // Due: its retention has run out and nothing holds it, so it waits for review.
-  if (filters.due) q = q.not("retain_until", "is", null).lte("retain_until", today).eq("on_hold", false);
-  if (filters.clientIds.length) q = q.in("client_id", filters.clientIds);
-  // The one client or engagement a folder of the Documents page stands for.
-  if (filters.recordIds.length) q = q.in("record_id", filters.recordIds);
-  if (filters.folderId) {
-    // With `under` the query already starts from that folder and the ones inside it.
-    if (!filters.under) q = q.eq("folder_id", filters.folderId);
-  } else if (filters.direct) {
-    // Only what sits directly on its record, in no folder.
-    q = q.is("folder_id", null);
-  }
-  if (filters.workTypes.length) q = q.in("work_type", filters.workTypes);
-  if (filters.uploaderIds.length) q = q.in("uploaded_by", filters.uploaderIds);
-  if (filters.removedByIds.length) q = q.in("archived_by", filters.removedByIds);
-
-  // Free text over the name, the reference and whose it is.
-  if (filters.search) {
-    const like = `*${filters.search}*`;
-    q = q.or(
-      `file_name.ilike.${like},reference.ilike.${like},record_name.ilike.${like},client_name.ilike.${like},note.ilike.${like}`,
-    );
-  }
-  if (filters.nameContains) q = q.ilike("file_name", `*${filters.nameContains}*`);
-  // The days are the organisation's. The bin's date column is when a file was removed.
-  if (filters.createdOn.length) {
-    const column = removed ? "archived_at" : "created_at";
-    q = q.or(dayRanges(filters.createdOn, timeZone).map((d) => `and(${column}.gte."${d.from}",${column}.lt."${d.to}")`).join(","));
-  }
-
-  // In force: signed paper whose window covers today (only binding types
-  // carry dates). Expiring is the
-  // same but ending within 60 days; expired has ended.
-  if (filters.effective) {
-    q = q.eq("status", "Signed");
-    if (filters.effective === "in_force") {
-      q = q.or(`effective_from.is.null,effective_from.lte.${today}`).or(`effective_to.is.null,effective_to.gte.${today}`);
-    } else if (filters.effective === "expiring") {
-      q = q.gte("effective_to", today).lte("effective_to", addDays(today, EXPIRING_DAYS));
-    } else if (filters.effective === "expired") {
-      q = q.lt("effective_to", today);
-    }
-  }
-  return q;
-}
+/** A whole list's worth of no filters, for the reads that take only who is asking. */
+const NO_FILTERS = parseListFilters(new URLSearchParams()) as Exclude<ReturnType<typeof parseListFilters>, { error: string }>;
 
 const PEOPLE_COLUMNS = ["uploaded_by", "updated_by", "archived_by", "submitted_by", "decided_by", "decided_for"] as const;
 
@@ -338,6 +274,8 @@ async function handleList(reader: Reader, request: Request, params: URLSearchPar
   const { serviceClient } = reader;
   const offset = Math.max(0, Number.parseInt(params.get("offset") ?? "0", 10) || 0);
   const limit = Math.min(MAX_PAGE, Math.max(1, Number.parseInt(params.get("limit") ?? "24", 10) || 24));
+  const cursor = (params.get("cursor") ?? "").trim();
+  if (cursor.length > 1000) return jsonResponse({ error: "Invalid cursor." }, request, 400);
   const filters = parseListFilters(params);
   if ("error" in filters) return jsonResponse({ error: filters.error }, request, 400);
   // What is due for disposal is for those who decide it.
@@ -347,39 +285,28 @@ async function handleList(reader: Reader, request: Request, params: URLSearchPar
   const sort = parseSort(params, removed);
   if (sort && "error" in sort) return jsonResponse({ error: sort.error }, request, 400);
   // Nothing is shared with the caller, so there is nothing to ask for.
-  if (filters.shared && reachParts(reader.reach).length === 0) {
-    return jsonResponse({ documents: [], total: 0 }, request);
+  if (filters.shared && reader.reach.length === 0) {
+    return jsonResponse({ documents: [], total: 0, totalCapped: false, nextCursor: null }, request);
   }
 
   const { timeZone } = await loadOrgLocale(serviceClient);
-  const today = appToday(new Date(), timeZone);
-  const matching = (options: Record<string, unknown>) =>
-    applyFilters(
-      // `under` takes a folder with every folder inside it.
-      filters.folderId && filters.under
-        ? registerUnder(serviceClient, reader.callerId, filters.folderId, REGISTER_COLUMNS, options)
-        : registerFor(serviceClient, reader.callerId, REGISTER_COLUMNS, options),
-      filters,
-      reader,
-      today,
-      timeZone,
-      removed,
-    );
-  const ordered = sort
-    ? matching({ count: "exact" }).order(sort.column, { ascending: sort.ascending })
-    // The usual order is newest first; the bin reads newest removed first.
-    : matching({ count: "exact" }).order(removed ? "archived_at" : "created_at", { ascending: false });
-  // The id settles ties, so a page never repeats or skips a file.
-  const { data, error, count } = await ordered.order("id").range(offset, offset + limit - 1);
-  // A page that starts past the last file is an empty page, with the real total.
-  if (isPastTheEnd(error)) {
-    const { count: total, error: countError } = await matching({ count: "exact", head: true });
-    if (countError) return internalError(request, countError, "document register count");
-    return jsonResponse({ documents: [], total: total ?? 0 }, request);
+  // The usual order is newest first (the bin's newest removed); the id settles ties.
+  const { data: page, error } = await serviceClient.rpc("list_documents", {
+    p_user: reader.callerId,
+    p_args: listArgs(filters, scopeOf(reader, removed, timeZone)),
+    p_sort: sort?.column ?? null,
+    p_ascending: sort?.ascending ?? true,
+    p_offset: offset,
+    p_limit: limit,
+    p_cursor: cursor || null,
+  });
+  if (error) {
+    if (String((error as { message?: string }).message ?? "").includes("Invalid cursor")) return jsonResponse({ error: "Invalid cursor." }, request, 400);
+    return internalError(request, error, "document register");
   }
-  if (error) return internalError(request, error, "document register");
+  const result = (page ?? {}) as { rows?: Row[]; total?: number; totalCapped?: boolean; nextCursor?: string | null };
+  const rows = result.rows ?? [];
 
-  const rows = (data ?? []) as Row[];
   const names = await namesFor(serviceClient, rows);
   // Asked for, each file says which folders it sits in, so a zip can lay them out.
   let paths: Map<string, string[]> | null = null;
@@ -408,7 +335,11 @@ async function handleList(reader: Reader, request: Request, params: URLSearchPar
         ...checkoutMarks(reader.callerId, liveCheckout(mark?.checkout ?? null, now)),
       };
     }),
-    total: count ?? 0,
+    // Exact, unless totalCapped says it counted this far and stopped.
+    total: Number(result.total ?? 0),
+    totalCapped: result.totalCapped === true,
+    // Pass it back as `cursor` for the next page; null when this is the last.
+    nextCursor: result.nextCursor ?? null,
   }, request);
 }
 
@@ -426,18 +357,10 @@ async function handleColumnValues(reader: Reader, request: Request, params: URLS
   if (filters.due && (await callerLevel(serviceClient, reader.callerId, ENTITY, "delete")) < LEVEL_ALL) {
     return jsonResponse({ error: "Only someone who can manage documents can review what is due for disposal." }, request, 403);
   }
-  if (filters.shared && reachParts(reader.reach).length === 0) return jsonResponse({ values: [], more: false }, request);
+  if (filters.shared && reader.reach.length === 0) return jsonResponse({ values: [], more: false }, request);
 
   const { timeZone } = await loadOrgLocale(serviceClient);
-  const { data, error } = await serviceClient.rpc("register_column_values", columnValueArgs(column, filters, {
-    callerId: reader.callerId,
-    removed,
-    ownUploader: reader.ownUploader,
-    teamId: reader.teamId,
-    reach: reader.reach,
-    timeZone,
-    today: appToday(new Date(), timeZone),
-  }));
+  const { data, error } = await serviceClient.rpc("document_column_values", columnValueArgs(column, filters, reader.callerId, scopeOf(reader, removed, timeZone)));
   if (error) return internalError(request, error, "column values");
   const rows = (data ?? []) as Row[];
   return jsonResponse({
@@ -455,38 +378,19 @@ async function handleColumnValues(reader: Reader, request: Request, params: URLS
  *  have a file, so it never offers a choice that finds nothing. */
 async function handleFacets(reader: Reader, request: Request) {
   const { serviceClient } = reader;
-  const { data, error } = await selectAllRows(() => {
-    const q = registerFor(serviceClient, reader.callerId, "id, record, record_id, client_id, client_name, document_type, work_type, uploaded_by")
-      .eq("is_latest", true);
-    return inTeam(applyOwnScope(q, reader.ownUploader, reader.reach), reader.teamId).order("id");
-  });
+  const { timeZone } = await loadOrgLocale(serviceClient);
+  const { data, error } = await serviceClient.rpc("document_facets", { p_user: reader.callerId, p_args: listArgs(NO_FILTERS, scopeOf(reader, false, timeZone)) });
   if (error) return internalError(request, error, "document facets");
-
-  const clients = new Map<string, string>();
-  const types = new Set<string>();
-  const workTypes = new Set<string>();
-  const uploaderIds = new Set<string>();
-  // How many files each client has in all, and each client's own files or engagement.
-  const clientFiles: Record<string, number> = {};
-  const recordFiles: Record<string, number> = {};
-  for (const row of data) {
-    if (typeof row.uploaded_by === "string") uploaderIds.add(row.uploaded_by);
-    if (typeof row.client_id === "string") {
-      clients.set(row.client_id, String(row.client_name ?? ""));
-      clientFiles[row.client_id] = (clientFiles[row.client_id] ?? 0) + 1;
-    }
-    const recordKey = `${row.record}:${row.record_id}`;
-    recordFiles[recordKey] = (recordFiles[recordKey] ?? 0) + 1;
-    if (typeof row.document_type === "string") types.add(row.document_type);
-    if (typeof row.work_type === "string" && row.work_type) workTypes.add(row.work_type);
-  }
+  const facets = (data ?? {}) as Row;
+  const uploaderIds = new Set(((facets.uploaderIds ?? []) as unknown[]).map(String));
   const names = await buildDisplayNameMap(serviceClient, uploaderIds);
   return jsonResponse({
-    clients: [...clients].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name)),
-    types: [...types].sort(),
-    workTypes: [...workTypes].sort(),
+    clients: ((facets.clients ?? []) as Row[]).map((c) => ({ id: String(c.id), name: String(c.name ?? "") })),
+    types: ((facets.types ?? []) as unknown[]).map(String),
+    workTypes: ((facets.workTypes ?? []) as unknown[]).map(String),
     uploaders: peopleOptions(uploaderIds, names),
-    counts: { clients: clientFiles, records: recordFiles },
+    // How many files each client has in all, and each client's own files or engagement.
+    counts: { clients: facets.clientCounts ?? {}, records: facets.recordCounts ?? {} },
   }, request);
 }
 
@@ -497,43 +401,27 @@ async function handleFacets(reader: Reader, request: Request) {
  */
 async function handleBinTree(reader: Reader, request: Request, uploader: string | null) {
   const { serviceClient } = reader;
-  const { data, error } = await selectAllRows(() => {
-    const q = registerFor(serviceClient, reader.callerId, "id, record, record_id, record_name, client_id, client_name, folder_id, document_type, archived_by")
-      .not("archived_at", "is", null);
-    return inTeam(uploader ? q.eq("uploaded_by", uploader) : q, reader.teamId).order("id");
+  const { timeZone } = await loadOrgLocale(serviceClient);
+  const { data, error } = await serviceClient.rpc("document_bin_tree", {
+    p_user: reader.callerId,
+    p_args: listArgs(NO_FILTERS, scopeOf({ ...reader, uploader }, true, timeZone)),
   });
   if (error) return internalError(request, error, "recycle bin tree");
-
-  const clients = new Map<string, { id: string; name: string; canFile: boolean; engagements: Map<string, string> }>();
-  const counts = { clients: {} as Record<string, number>, records: {} as Record<string, number>, folders: {} as Record<string, number> };
-  const add = (into: Record<string, number>, key: string) => { into[key] = (into[key] ?? 0) + 1; };
+  const tree = (data ?? {}) as Row;
   // What the list's column filters offer: only what a removed file has.
-  const types = new Set<string>();
-  const removerIds = new Set<string>();
-  for (const row of data as Row[]) {
-    if (typeof row.document_type === "string") types.add(row.document_type);
-    if (typeof row.archived_by === "string") removerIds.add(row.archived_by);
-    const clientId = String(row.client_id);
-    const client = clients.get(clientId) ?? { id: clientId, name: String(row.client_name ?? ""), canFile: false, engagements: new Map() };
-    clients.set(clientId, client);
-    // `canFile` is the tree's word for "show the client's own files".
-    if (row.record === "client") client.canFile = true;
-    else client.engagements.set(String(row.record_id), String(row.record_name ?? ""));
-    add(counts.clients, clientId);
-    add(counts.records, `${row.record}:${row.record_id}`);
-    if (typeof row.folder_id === "string") add(counts.folders, row.folder_id);
-  }
+  const removerIds = new Set(((tree.removerIds ?? []) as unknown[]).map(String));
   const names = await buildDisplayNameMap(serviceClient, removerIds);
   return jsonResponse({
-    types: [...types].sort(),
+    types: ((tree.types ?? []) as unknown[]).map(String),
     removers: peopleOptions(removerIds, names),
-    clients: [...clients.values()].map((c) => ({
-      id: c.id,
-      name: c.name,
-      canFile: c.canFile,
-      engagements: [...c.engagements].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name)),
+    // `canFile` is the tree's word for "show the client's own files".
+    clients: ((tree.clients ?? []) as Row[]).map((c) => ({
+      id: String(c.id),
+      name: String(c.name ?? ""),
+      canFile: c.canFile === true,
+      engagements: ((c.engagements ?? []) as Row[]).map((e) => ({ id: String(e.id), name: String(e.name ?? "") })),
     })),
-    counts,
+    counts: tree.counts ?? { clients: {}, records: {}, folders: {} },
   }, request);
 }
 
@@ -546,25 +434,19 @@ async function handleFolders(reader: Reader, request: Request, params: URLSearch
   const record = params.get("record") ?? "";
   const recordId = params.get("recordId") ?? "";
   if (!(record in REGISTER) || !isUuid(recordId)) return jsonResponse({ error: "Invalid record." }, request, 400);
+  const { timeZone } = await loadOrgLocale(serviceClient);
   const [{ data, error }, files] = await Promise.all([
     foldersFor(serviceClient, reader.callerId, "id, parent_id, name, restricted")
       .eq(folderOwner(record), recordId)
       .order("name"),
     // The files the caller's list would show here, so a count never gives away one it hides.
-    selectAllRows(() => {
-      const q = registerFor(serviceClient, reader.callerId, "id, folder_id")
-        .not("folder_id", "is", null)
-        .eq("record", record)
-        .eq("record_id", recordId)
-        .eq("is_latest", true);
-      return applyOwnScope(q, reader.ownUploader, reader.reach).order("id");
+    serviceClient.rpc("document_folder_counts", {
+      p_user: reader.callerId,
+      p_args: listArgs({ ...NO_FILTERS, recordIds: [recordId] }, { ...scopeOf(reader, false, timeZone), teamId: null }),
     }),
   ]);
   if (error ?? files.error) return internalError(request, error ?? files.error, "document folders");
-  const inFolder = new Map<string, number>();
-  for (const file of files.data as Row[]) {
-    if (typeof file.folder_id === "string") inFolder.set(file.folder_id, (inFolder.get(file.folder_id) ?? 0) + 1);
-  }
+  const inFolder = new Map(((files.data ?? []) as Row[]).map((f) => [String(f.folder_id), Number(f.files ?? 0)]));
   return jsonResponse({
     folders: ((data ?? []) as Row[])
       .map((f) => ({
@@ -580,18 +462,14 @@ async function handleFolders(reader: Reader, request: Request, params: URLSearch
 /** Every folder the caller sees, on every record (or one team's), for the tree's search. */
 async function handleAllFolders(reader: Reader, request: Request) {
   const { serviceClient, callerId, teamId } = reader;
-  const [{ data, error }, ofTeam] = await Promise.all([
-    selectAllRows(() => foldersFor(serviceClient, callerId, "id, parent_id, name, restricted, client_id, engagement_id").order("id")),
-    // A folder's team is its record's, which places_for has.
-    teamId
-      ? selectAllRows(() => placesFor(serviceClient, callerId).eq("kind", "folder").eq("seen", true).eq("team_id", teamId).order("id"))
-      : Promise.resolve({ data: [] as Row[], error: null }),
-  ]);
-  if (error ?? ofTeam.error) return internalError(request, error ?? ofTeam.error, "document folders");
-  const teamFolders = new Set(ofTeam.data.map((p) => String(p.id)));
+  const { data, error } = await selectAllRows(() => {
+    const q = foldersFor(serviceClient, callerId, "id, parent_id, name, restricted, client_id, engagement_id");
+    // A folder keeps its record's team.
+    return (teamId ? q.eq("team_id", teamId) : q).order("id");
+  });
+  if (error) return internalError(request, error, "document folders");
   return jsonResponse({
     folders: (data as Row[])
-      .filter((f) => !teamId || teamFolders.has(String(f.id)))
       .map((f) => ({
         id: f.id,
         parentId: f.parent_id ?? null,
@@ -652,8 +530,8 @@ async function handleVersions(reader: Reader, request: Request, params: URLSearc
   const familyId = params.get("familyId") ?? "";
   if (!(record in REGISTER) || !isUuid(familyId)) return jsonResponse({ error: "Invalid document." }, request, 400);
 
-  const q = registerFor(serviceClient, reader.callerId, REGISTER_COLUMNS).eq("record", record).eq("family_id", familyId);
-  const { data, error } = await applyOwnScope(q, reader.ownUploader, reader.reach).order("version", { ascending: false });
+  const { data, error } = await registerFor(serviceClient, reader.callerId, REGISTER_COLUMNS, undefined, reader.own)
+    .eq("record", record).eq("family_id", familyId).order("version", { ascending: false });
   if (error) return internalError(request, error, "document versions");
   const rows = (data ?? []) as Row[];
   const names = await namesFor(serviceClient, rows);
@@ -663,36 +541,32 @@ async function handleVersions(reader: Reader, request: Request, params: URLSearc
 /** Home: what waits on the caller, what was added last, and how the files stand. */
 async function handleDashboard(reader: Reader, request: Request) {
   const { serviceClient, callerId } = reader;
-  // deno-lint-ignore no-explicit-any
-  const own = (q: any) => inTeam(applyOwnScope(q, reader.ownUploader, reader.reach), reader.teamId);
-  const latest = () => registerFor(serviceClient, callerId, "id", { count: "exact", head: true }).eq("is_latest", true);
-  const [waiting, recent, caller, ...counts] = await Promise.all([
+  const { timeZone } = await loadOrgLocale(serviceClient);
+  const args = listArgs(NO_FILTERS, scopeOf(reader, false, timeZone));
+  const [waiting, recent, caller, counts] = await Promise.all([
     // Every waiting file the caller sees, whoever uploaded it: an approver need not own it.
-    selectAllRows(() =>
-      inTeam(registerFor(serviceClient, callerId, REGISTER_COLUMNS).eq("is_latest", true).eq("approval_state", "pending"), reader.teamId).order("id")
-    ),
-    own(registerFor(serviceClient, callerId, REGISTER_COLUMNS).eq("is_latest", true))
-      .order("created_at", { ascending: false }).order("id").limit(DASHBOARD_ROWS),
+    selectAllRows(() => serviceClient.rpc("waiting_documents", { p_user: callerId, p_team: reader.teamId }).select(REGISTER_COLUMNS).order("id")),
+    serviceClient.rpc("list_documents", { p_user: callerId, p_args: args, p_limit: DASHBOARD_ROWS }),
     callerTeams(serviceClient, callerId),
-    ...APPROVAL_STATES.map((state) => own(latest()).eq("approval_state", state)),
-    own(latest()).eq("on_hold", true),
+    serviceClient.rpc("document_state_counts", { p_user: callerId, p_args: args }),
   ]);
-  const failed = waiting.error ?? recent.error ?? counts.find((c) => c.error)?.error;
+  const failed = waiting.error ?? recent.error ?? counts.error;
   if (failed) return internalError(request, failed, "document dashboard");
+  const byState = ((counts.data as Row | null)?.byState ?? {}) as Record<string, number>;
 
   const standing = await standings(serviceClient, callerId, caller, waiting.data);
   // Not the ones the caller has already approved and others still hold.
   const mine = waiting.data
     .filter((row) => waitsOn(standing.get(String(row.id))))
     .sort((a, b) => String(a.submitted_at ?? "").localeCompare(String(b.submitted_at ?? "")));
-  const recentRows = (recent.data ?? []) as Row[];
+  const recentRows = ((recent.data as Row | null)?.rows ?? []) as Row[];
   const names = await namesFor(serviceClient, [...mine, ...recentRows]);
   return jsonResponse({
     awaitingMe: mine.slice(0, 50).map((row) => toDocument(row, names)),
     awaitingMeCount: mine.length,
     recent: recentRows.map((row) => toDocument(row, names)),
-    byState: Object.fromEntries(APPROVAL_STATES.map((state, i) => [state, counts[i].count ?? 0])),
-    onHold: counts[APPROVAL_STATES.length].count ?? 0,
+    byState: Object.fromEntries(APPROVAL_STATES.map((state) => [state, Number(byState[state] ?? 0)])),
+    onHold: Number((counts.data as Row | null)?.onHold ?? 0),
   }, request);
 }
 
@@ -704,11 +578,9 @@ async function handleDashboard(reader: Reader, request: Request) {
 async function handleWaitingCount(reader: Reader, request: Request, caller: CallerTeams) {
   const { serviceClient, callerId } = reader;
   const waiting = await selectAllRows(() =>
-    inTeam(
-      registerFor(serviceClient, callerId, "id, record, record_id, record_name, client_id, client_name, team_id, file_name, document_type, uploaded_by, submitted_by, submitted_at")
-        .eq("is_latest", true).eq("approval_state", "pending"),
-      reader.teamId,
-    ).order("id")
+    serviceClient.rpc("waiting_documents", { p_user: callerId, p_team: reader.teamId })
+      .select("id, record, record_id, record_name, client_id, client_name, team_id, file_name, document_type, uploaded_by, submitted_by, submitted_at")
+      .order("id")
   );
   if (waiting.error) return internalError(request, waiting.error, "waiting count");
   let standing;
@@ -746,20 +618,22 @@ async function handleApproval(reader: Reader, request: Request, params: URLSearc
   if (error) return internalError(request, error, "read document");
   if (!row) return jsonResponse({ error: "Document not found." }, request, 404);
 
-  const [standing, writeLevel, deleteLevel, today, flags, given, above] = await Promise.all([
+  const [standing, writeLevel, deleteLevel, today, given, above] = await Promise.all([
     standingOn(serviceClient, callerId, row),
     callerLevel(serviceClient, callerId, ENTITY, "write"),
     callerLevel(serviceClient, callerId, ENTITY, "delete"),
     orgToday(serviceClient),
-    serviceClient.from(REGISTER[record].table).select("decided_for_group").eq("id", documentId).maybeSingle(),
     serviceClient.from("document_approvals").select("profile_id").eq("record", record).eq("document_id", documentId),
     placeHold(serviceClient, record, String(row.record_id)),
   ]);
-  if (flags.error ?? given.error) return internalError(request, flags.error ?? given.error, "read approvals");
+  if (given.error) return internalError(request, given.error, "read approvals");
   const right = standing?.right ?? null;
   const routing = standing?.routing ?? null;
   const mine = row.uploaded_by === callerId;
-  if (readLevel < LEVEL_ALL && !mine && !right?.ok && !rowInReach(row, reader.reach)) return jsonResponse({ error: "Document not found." }, request, 404);
+  // At Own: files they started, what they reach, and one waiting on their decision.
+  if (readLevel < LEVEL_ALL && row.file_uploaded_by !== callerId && !right?.ok && !pathInReach(row.path, reader.reach)) {
+    return jsonResponse({ error: "Document not found." }, request, 404);
+  }
 
   const approvedIds = ((given.data ?? []) as Row[]).map((a) => String(a.profile_id));
   const names = await buildDisplayNameMap(serviceClient, new Set([
@@ -785,7 +659,7 @@ async function handleApproval(reader: Reader, request: Request, params: URLSearc
       decidedAtUtc: row.decided_at ?? null,
       decisionComment: row.decision_comment ?? null,
       // One member approved for a group that needed everyone.
-      decidedForGroup: flags.data?.decided_for_group === true,
+      decidedForGroup: row.decided_for_group === true,
       canSubmit: maySubmit && refusal === null,
       canDecide: right?.ok === true,
       // Why the caller can't decide a waiting file, so the screen can say.
@@ -824,7 +698,7 @@ async function handleUrl(reader: Reader, request: Request, params: URLSearchPara
   // At Own: your uploads, what you are added to or shared, and a file waiting
   // on your decision (you can't approve what you can't read).
   const visible = !!row &&
-    (readLevel >= LEVEL_ALL || row.uploaded_by === callerId || rowInReach(row, reader.reach) ||
+    (readLevel >= LEVEL_ALL || row.file_uploaded_by === callerId || pathInReach(row.path, reader.reach) ||
       (await standingOn(serviceClient, callerId, row))?.right.ok === true);
   if (!row || !visible) return jsonResponse({ error: "Document not found." }, request, 404);
 
@@ -846,8 +720,8 @@ async function handleHistory(reader: Reader, request: Request, params: URLSearch
   const familyId = params.get("familyId") ?? "";
   if (!(record in REGISTER) || !isUuid(familyId)) return jsonResponse({ error: "Invalid document." }, request, 400);
   // Only for a file the caller can see.
-  const seen = registerFor(serviceClient, reader.callerId, "id").eq("record", record).eq("family_id", familyId);
-  const { data: file, error: fileError } = await applyOwnScope(seen, reader.ownUploader, reader.reach).limit(1);
+  const { data: file, error: fileError } = await registerFor(serviceClient, reader.callerId, "id", undefined, reader.own)
+    .eq("record", record).eq("family_id", familyId).limit(1);
   if (fileError) return internalError(request, fileError, "read document");
   if (!file?.length) return jsonResponse({ error: "Document not found." }, request, 404);
 
@@ -950,20 +824,18 @@ async function accessItem(serviceClient: ServiceClient, callerId: string, reques
       const rows = (data ?? []) as Row[];
       const latest = rows.find((r) => r.is_latest === true) ?? rows[0];
       if (!latest) return jsonResponse({ error: "Document not found." }, request, 404);
-      const [where, first, canEdit] = await Promise.all([
+      const [where, canEdit] = await Promise.all([
         placeFor(serviceClient, callerId, latest.folder_id ? "folder" : String(target.record), String(latest.folder_id ?? latest.record_id)),
-        // Whoever uploaded the file first is its uploader; a later version's doesn't make it theirs.
-        serviceClient.from(REGISTER[String(target.record)].table).select("uploaded_by, access_by_admin").eq("family_id", target.id).order("version").limit(1).maybeSingle(),
         fileCanEdit(serviceClient, callerId, String(target.record), target.id),
       ]);
-      if (first.error) throw first.error;
       return {
         target,
         teamId: String(latest.team_id),
         restricted: latest.restricted === true,
         locked: latest.restricted === true || where?.locked === true,
+        // Whoever uploaded the file first is its uploader; a later version's doesn't make it theirs.
         // Once an admin has chosen who sees the file, only admins change it.
-        uploadedByCaller: first.data?.uploaded_by === callerId && first.data?.access_by_admin !== true,
+        uploadedByCaller: latest.file_uploaded_by === callerId && latest.access_by_admin !== true,
         canEdit,
         file: latest,
       };
@@ -1415,7 +1287,7 @@ async function handleDispose(ctx: MutationContext): Promise<Response> {
   const placeHeld = await placeHeldRefusal(ctx, row);
   if (placeHeld) return placeHeld;
 
-  const versions = await serviceClient.from(table).select("on_hold, retain_until").eq("family_id", row.family_id);
+  const versions = await serviceClient.from(table).select("on_hold, retain_until").eq("file_id", row.family_id);
   if (versions.error) return internalError(request, versions.error, "read document versions");
   const kept = (v: Row) => ({ onHold: v.on_hold === true, retainUntil: typeof v.retain_until === "string" ? v.retain_until : null });
   const refusal = disposalRefusal(
@@ -1552,11 +1424,11 @@ async function handleDeleteFolder(ctx: MutationContext): Promise<Response> {
   if (refused) return refused;
   const folder = await namedFolder(ctx, payload.folderId);
   if (folder instanceof Response) return folder;
-  const table = REGISTER[folder.client_id ? "client" : "engagement"].table;
+  // A file with a live version counts as a file; one whose every version is in the bin as removed.
   const [folders, files, removed] = await Promise.all([
     serviceClient.from("document_folders").select("id", { count: "exact", head: true }).eq("parent_id", folder.id),
-    serviceClient.from(table).select("id", { count: "exact", head: true }).eq("folder_id", folder.id).is("archived_at", null),
-    serviceClient.from(table).select("id", { count: "exact", head: true }).eq("folder_id", folder.id).not("archived_at", "is", null),
+    serviceClient.from("files").select("id", { count: "exact", head: true }).eq("folder_id", folder.id).is("archived_at", null),
+    serviceClient.from("files").select("id", { count: "exact", head: true }).eq("folder_id", folder.id).not("archived_at", "is", null),
   ]);
   const failed = folders.error ?? files.error ?? removed.error;
   if (failed) return internalError(request, failed, "read folder contents");
@@ -1605,7 +1477,8 @@ async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
   const file = await namedFile(ctx);
   if (file instanceof Response) return file;
   const { row } = file;
-  if (perm.level < LEVEL_ALL && row.uploaded_by !== callerId) {
+  // A move takes every version, so the file has to be theirs: they uploaded its first version.
+  if (perm.level < LEVEL_ALL && row.file_uploaded_by !== callerId) {
     return jsonResponse({ error: "You can only move files you uploaded." }, request, 403);
   }
   const fromRecord = String(row.record);
@@ -1617,8 +1490,7 @@ async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
   if (viewOnly) return viewOnly;
   // The name it goes by: its family's latest live version.
   const { data: latest, error: latestError } = await serviceClient
-    .from(file.table).select("file_name").eq("family_id", row.family_id).is("archived_at", null)
-    .order("version", { ascending: false }).limit(1).maybeSingle();
+    .from("files").select("file_name").eq("id", row.family_id).is("archived_at", null).maybeSingle();
   if (latestError) return internalError(request, latestError, "read document versions");
   const nameTaken = async (folder: string | null) =>
     !!latest && await fileNameTaken(serviceClient, REGISTER[toRecord], toId, folder, String(latest.file_name), String(row.family_id));
@@ -1648,7 +1520,9 @@ async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
       const onRecord = await namedPlace(ctx, toRecord, toId, "write");
       if (onRecord instanceof Response) return onRecord;
     }
-    const { error } = await serviceClient.from(file.table).update({ folder_id: folderId }).eq("family_id", row.family_id);
+    const { error } = await serviceClient.from("files").update({ folder_id: folderId }).eq("id", row.family_id);
+    // Another file took the name there between the check and now.
+    if (clashOf(error) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
     if (error) return internalError(request, error, "move document");
     await logDocumentEvent(serviceClient, row, "moved", callerId, folderName ? `To ${folderName}` : "Out of its folder");
     return jsonResponse({ message: "Document moved." }, request);
@@ -1656,7 +1530,7 @@ async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
 
   const today = appToday(new Date(), (await loadOrgLocale(serviceClient)).timeZone);
   // Every version goes with it, so every version is asked, not only the one named.
-  const held = await serviceClient.from(file.table).select("on_hold, retain_until").eq("family_id", row.family_id);
+  const held = await serviceClient.from(file.table).select("on_hold, retain_until").eq("file_id", row.family_id);
   if (held.error) return internalError(request, held.error, "read document versions");
   const stuck = leaveRefusal(
     { archived: !!row.archived_at },
@@ -1692,7 +1566,7 @@ async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
     }
   };
   if (source.bucket !== dest.bucket) {
-    const versions = await serviceClient.from(source.table).select("storage_path").eq("family_id", row.family_id);
+    const versions = await serviceClient.from(source.table).select("storage_path").eq("file_id", row.family_id);
     if (versions.error) return internalError(request, versions.error, "read document versions");
     for (const version of (versions.data ?? []) as Row[]) {
       const path = String(version.storage_path);
@@ -1713,6 +1587,7 @@ async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
   });
   if (error) {
     await putBack();
+    if (clashOf(error) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
     return internalError(request, error, "move document");
   }
   await logDocumentEvent(
@@ -1746,15 +1621,15 @@ async function handleCopyDocument(ctx: MutationContext): Promise<Response> {
     source = (data as Row | null) ?? null;
   }
   if (!source) return jsonResponse({ error: "A removed file can't be copied. Restore it first." }, request, 400);
-  // At Documents read Own, only a file the caller uploaded or reaches, as with opening it.
-  if (ctx.readLevel < LEVEL_ALL && source.uploaded_by !== callerId) {
-    let reach: Reach;
+  // At Documents read Own, only a file the caller started or reaches, as with opening it.
+  if (ctx.readLevel < LEVEL_ALL && source.file_uploaded_by !== callerId) {
+    let reach: readonly string[];
     try {
-      reach = await loadReach(serviceClient, callerId, ctx.caller);
+      reach = await loadReach(serviceClient, callerId);
     } catch (reachError) {
       return internalError(request, reachError, "read document access");
     }
-    if (!rowInReach(source, reach)) return jsonResponse({ error: "Document not found." }, request, 404);
+    if (!pathInReach(source.path, reach)) return jsonResponse({ error: "Document not found." }, request, 404);
   }
 
   const to = payload.to && typeof payload.to === "object" ? payload.to as Row : null;
@@ -1803,11 +1678,12 @@ async function handleCopyDocument(ctx: MutationContext): Promise<Response> {
     .copy(String(stored.storage_path), path, { destinationBucket: dest.bucket });
   if (copyError) return internalError(request, copyError, "copy stored file");
   // Its status, approval, hold, retention and lock are left to start as a new upload's do.
-  const { data: inserted, error: insertError } = await serviceClient
-    .from(dest.table)
-    .insert({
-      [dest.idColumn]: toId,
-      folder_id: folderId,
+  const { data: inserted, error: insertError } = await serviceClient.rpc("insert_document", {
+    p_record: toRecord,
+    p_record_id: toId,
+    p_folder: folderId,
+    p_family: null,
+    p_row: {
       file_name: source.file_name,
       content_type: source.content_type,
       size_bytes: source.size_bytes,
@@ -1819,12 +1695,12 @@ async function handleCopyDocument(ctx: MutationContext): Promise<Response> {
       effective_to: source.effective_to,
       note: source.note,
       custom: source.custom ?? {},
-    })
-    .select("id, family_id")
-    .single();
+    },
+  });
   if (insertError || !inserted?.id) {
     // Only the copy just made goes; the original is never touched.
     await serviceClient.storage.from(dest.bucket).remove([path]);
+    if (clashOf(insertError) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
     return internalError(request, insertError, "copy document");
   }
   const where = `${target.name}${folderName ? `, ${folderName}` : ""}`;
@@ -2128,12 +2004,19 @@ Deno.serve((request) =>
       const teamId = teamParam(params);
       if (teamId === false) return jsonResponse({ error: "Invalid teamId." }, request, 400);
       const caller = await callerTeams(serviceClient, callerId);
+      let reach: readonly string[];
+      try {
+        reach = await loadReach(serviceClient, callerId);
+      } catch (reachError) {
+        return internalError(request, reachError, "read document access");
+      }
       const reader: Reader = {
         serviceClient,
         callerId,
-        // Own: the files you uploaded, and what you are added to or shared.
-        ownUploader: perm.level === LEVEL_OWN ? callerId : null,
-        reach: await loadReach(serviceClient, callerId, caller),
+        // Own: the files you started, and what you are added to or shared.
+        own: perm.level === LEVEL_OWN,
+        uploader: null,
+        reach,
         teamId,
       };
       const action = params.get("action") ?? "list";
@@ -2148,7 +2031,7 @@ Deno.serve((request) =>
       if ((action === "list" || action === "column_values") && params.get("removed") === "true") {
         const scope = binScope(perm.level, await callerLevel(serviceClient, callerId, ENTITY, "delete"), callerId);
         if (!scope.ok) return jsonResponse({ error: scope.error }, request, 403);
-        const bin = { ...reader, ownUploader: scope.uploader };
+        const bin = { ...reader, uploader: scope.uploader };
         return action === "list" ? handleList(bin, request, params, true) : handleColumnValues(bin, request, params, true);
       }
       if (action === "bin_tree") {

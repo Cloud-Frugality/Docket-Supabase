@@ -3,17 +3,24 @@ import { binCutoff } from "./document-rules.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
 import { checkoutCutoff } from "./document-checkout.ts";
 
-// Where removed files live, and the bucket their bytes are in.
+// Removed versions are file_versions rows; a client's own files are in one
+// bucket and an engagement's in another, so each is a pass of its own.
 // `held` reads the hold on the place above each file, so one under a held
 // client or engagement is left out at the query.
 const BIN_TABLES = [
-  { table: "client_documents", bucket: "client-documents", record: "client", held: "clients!inner(on_hold)", holds: ["clients.on_hold"] },
   {
-    table: "engagement_documents",
+    bucket: "client-documents",
+    record: "client",
+    held: "files!inner(engagement_id, clients!inner(on_hold))",
+    only: { column: "files.engagement_id", isNull: true },
+    holds: ["files.clients.on_hold"],
+  },
+  {
     bucket: "engagement-documents",
     record: "engagement",
-    held: "engagements!inner(on_hold, clients!inner(on_hold))",
-    holds: ["engagements.on_hold", "engagements.clients.on_hold"],
+    held: "files!inner(engagement_id, engagements!inner(on_hold, clients!inner(on_hold)))",
+    only: { column: "files.engagement_id", isNull: false },
+    holds: ["files.engagements.on_hold", "files.engagements.clients.on_hold"],
   },
 ] as const;
 
@@ -37,24 +44,25 @@ export async function sweepBin(serviceClient: ServiceClient, today: string): Pro
     const days = typeof org.bin_retention_days === "number" ? org.bin_retention_days : null;
     if (!days) return 0;
     const cutoff = binCutoff(new Date(), days);
-    for (const { table, bucket, record, held, holds } of BIN_TABLES) {
+    for (const { bucket, record, held, only, holds } of BIN_TABLES) {
       let query = serviceClient
-        .from(table)
-        .select(`id, storage_path, family_id, file_name, ${held}`)
+        .from("file_versions")
+        .select(`id, storage_path, file_id, file_name, ${held}`)
         .lt("archived_at", cutoff)
         .eq("on_hold", false)
         .or(`retain_until.is.null,retain_until.lte.${today}`);
+      query = only.isNull ? query.is(only.column, null) : query.not(only.column, "is", null);
       for (const hold of holds) query = query.eq(hold, false);
       const { data, error } = await query.order("archived_at").limit(BATCH);
       if (error) throw error;
       if (!data || data.length === 0) continue;
       // Rows first: a leftover object is invisible, a row pointing at nothing is a broken download.
-      const { error: deleteError } = await serviceClient.from(table).delete().in("id", data.map((d: Record<string, unknown>) => d.id));
+      const { error: deleteError } = await serviceClient.from("file_versions").delete().in("id", data.map((d: Record<string, unknown>) => d.id));
       if (deleteError) throw deleteError;
       const { error: storageError } = await serviceClient.storage.from(bucket).remove(data.map((d: Record<string, unknown>) => String(d.storage_path)));
       if (storageError) console.error(`recycle bin sweep: ${data.length} stored files left behind in ${bucket}`, storageError.message);
       // No actor: the history reads this as the automatic clean-up.
-      for (const file of data) await logDocumentEvent(serviceClient, { ...file, record }, "deleted", null, `After ${days} days in the recycle bin`);
+      for (const file of data) await logDocumentEvent(serviceClient, { ...file, family_id: file.file_id, record }, "deleted", null, `After ${days} days in the recycle bin`);
       deleted += data.length;
     }
   } catch (error) {
@@ -66,7 +74,7 @@ export async function sweepBin(serviceClient: ServiceClient, today: string): Pro
 // An upload is given a path before it is filed. One never filed (the app was
 // closed, the file was refused) leaves an object no row names.
 const UPLOAD_BUCKETS = ["client-documents", "engagement-documents", "feature-request-documents"] as const;
-const UPLOAD_TABLES = ["client_documents", "engagement_documents", "feature_request_documents"] as const;
+const UPLOAD_TABLES = ["file_versions", "feature_request_documents"] as const;
 
 /** How long an upload may wait to be filed before it counts as left behind. */
 export const ORPHAN_AGE_HOURS = 24;

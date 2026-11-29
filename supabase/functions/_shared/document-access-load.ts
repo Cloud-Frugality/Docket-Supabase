@@ -1,27 +1,27 @@
 import type { ServiceClient } from "./service-client.ts";
-import type { CallerTeams } from "./permissions.ts";
-import { selectAllRows } from "./paging.ts";
+import { callerContext } from "./permissions.ts";
 import { isUuid } from "./validation.ts";
-import { foldersWithin, ownScopeFilter, reachParts, type Reach } from "./document-access.ts";
 
 type Row = Record<string, unknown>;
 
 // Who sees which client, engagement, folder and file is one rule in SQL
-// (register_for, clients_for, engagements_for, folders_for, places_for). Every
-// read on behalf of a caller starts from one of these, so PostgREST filters,
-// orders, pages and counts what the caller sees. A read that skips them is a leak.
+// (private.sees, behind register_for, clients_for, engagements_for,
+// folders_for, places_for and the list functions). Every read on behalf of a
+// caller starts from one of these. The first five are inlined into the query
+// PostgREST makes, so its filters, order and page reach the indexes; a whole
+// list goes through list_documents. A read that skips them is a leak.
 
 // deno-lint-ignore no-explicit-any
 type Query = any;
 
-/** Every file version the caller sees, as a query over the register's columns. */
-export function registerFor(serviceClient: ServiceClient, callerId: string, columns: string, options?: Record<string, unknown>): Query {
-  return serviceClient.rpc("register_for", { p_user: callerId }, options).select(columns);
-}
-
-/** The same, for one folder and every folder inside it. */
-export function registerUnder(serviceClient: ServiceClient, callerId: string, folderId: string, columns: string, options?: Record<string, unknown>): Query {
-  return serviceClient.rpc("register_under", { p_user: callerId, p_folder: folderId }, options).select(columns);
+/**
+ * Every file version the caller sees, as a query over the register's columns.
+ * With `own` (Documents Own), only files they started or reach by being added
+ * or shared. Filter it to a few rows (an id, a family, a record): a whole list
+ * goes through list_documents.
+ */
+export function registerFor(serviceClient: ServiceClient, callerId: string, columns: string, options?: Record<string, unknown>, own = false): Query {
+  return serviceClient.rpc("register_for", { p_user: callerId, p_own: own }, options).select(columns);
 }
 
 /**
@@ -107,84 +107,15 @@ export async function placeFor(serviceClient: ServiceClient, callerId: string, k
   return data ? toPlace(data as Row) : null;
 }
 
-/** Whether the caller sees one file version. Throws on a read error. */
-export async function fileSeen(serviceClient: ServiceClient, callerId: string, record: string, id: string): Promise<boolean> {
-  const { count, error } = await registerFor(serviceClient, callerId, "id", { count: "exact", head: true }).eq("record", record).eq("id", id);
-  if (error) throw error;
-  return (count ?? 0) > 0;
-}
-
 /**
  * What the caller reaches by being added to an item or by a share that has
- * not run out, folders with everything inside them. It feeds the Documents
- * Own filter and Shared with Me. Throws rather than guess.
+ * not run out, as the ids of those items (from their context). A file or place
+ * is reached when its path names one (pathInReach). Throws rather than guess.
  */
-export async function loadReach(serviceClient: ServiceClient, callerId: string, caller: CallerTeams): Promise<Reach> {
-  const now = new Date().toISOString();
-  const [added, shared] = await Promise.all([
-    selectAllRows(() =>
-      serviceClient.from("document_access").select("client_id, engagement_id, folder_id, family_id").eq("profile_id", callerId).order("id")
-    ),
-    selectAllRows(() => {
-      const q = serviceClient.from("document_shares").select("client_id, engagement_id, folder_id, family_id");
-      return (caller.teamIds.length > 0
-        ? q.or(`profile_id.eq.${callerId},team_id.in.(${caller.teamIds.join(",")})`)
-        : q.eq("profile_id", callerId))
-        .or(`expires_at.is.null,expires_at.gt."${now}"`)
-        // A share the caller gave a team of their own opens nothing more to them.
-        .or(`team_id.is.null,shared_by.is.null,shared_by.neq.${callerId}`)
-        .order("id");
-    }),
-  ]);
-  if (added.error ?? shared.error) throw added.error ?? shared.error;
-
-  const clientIds = new Set<string>();
-  const engagementIds = new Set<string>();
-  const roots = new Set<string>();
-  const familyIds = new Set<string>();
-  for (const row of [...added.data, ...shared.data]) {
-    if (typeof row.client_id === "string") clientIds.add(row.client_id);
-    if (typeof row.engagement_id === "string") engagementIds.add(row.engagement_id);
-    if (typeof row.folder_id === "string") roots.add(row.folder_id);
-    if (typeof row.family_id === "string") familyIds.add(row.family_id);
-  }
-
-  // A folder covers the folders inside it, so read the trees those folders sit in.
-  let folderIds = new Set<string>();
-  if (roots.size > 0) {
-    const named = await serviceClient.from("document_folders").select("client_id, engagement_id").in("id", [...roots]);
-    if (named.error) throw named.error;
-    const owners = (column: string) => [...new Set(((named.data ?? []) as Row[]).map((f) => f[column]).filter((id): id is string => typeof id === "string"))];
-    const parts = [
-      ...(owners("client_id").length > 0 ? [`client_id.in.(${owners("client_id").join(",")})`] : []),
-      ...(owners("engagement_id").length > 0 ? [`engagement_id.in.(${owners("engagement_id").join(",")})`] : []),
-    ];
-    const tree = parts.length > 0
-      ? await selectAllRows(() => serviceClient.from("document_folders").select("id, parent_id").or(parts.join(",")).order("id"))
-      : { data: [], error: null };
-    if (tree.error) throw tree.error;
-    folderIds = foldersWithin(
-      tree.data.map((f) => ({ id: String(f.id), parentId: typeof f.parent_id === "string" ? f.parent_id : null })),
-      roots,
-    );
-  }
-  return { clientIds, engagementIds, folderIds, familyIds };
-}
-
-/**
- * Narrows a register query to what someone at Documents Own gets: what they
- * uploaded, and what they are added to or shared. No uploader means they see
- * every file they can see, so nothing is narrowed. The one place the Own
- * filter is built.
- */
-export function applyOwnScope(query: Query, ownUploader: string | null, reach: Reach): Query {
-  return ownUploader ? query.or(ownScopeFilter(ownUploader, reach)) : query;
-}
-
-/** Narrows a register query to Shared with Me, or null when nothing is shared with the caller. */
-export function applyShared(query: Query, reach: Reach): Query | null {
-  const parts = reachParts(reach);
-  return parts.length > 0 ? query.or(parts.join(",")) : null;
+export async function loadReach(serviceClient: ServiceClient, callerId: string): Promise<string[]> {
+  const context = await callerContext(serviceClient, callerId);
+  if (!context) throw new Error("Unable to read the caller's access.");
+  return context.reachIds;
 }
 
 /** The `teamId` a list was asked to narrow to: null for every team, false when it isn't an id. */

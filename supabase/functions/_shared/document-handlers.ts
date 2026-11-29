@@ -13,15 +13,15 @@ import { documentStoragePath, validateDocument } from "./documents.ts";
 import { storedUploadRules, type UploadRules } from "./upload-rules.ts";
 import { inspectFile, parseChecksOff } from "./file-inspection.ts";
 import { buildDisplayNameMap } from "./display-names.ts";
-import { callerLevel, callerTeams, LEVEL_ALL, LEVEL_OWN, requirePermission } from "./permissions.ts";
+import { callerLevel, LEVEL_ALL, LEVEL_OWN, requirePermission } from "./permissions.ts";
 import { fileNameClash, legacyMetadata, parseDocumentMetadata, removalRefusal, SAME_FILE_NAME, type DocumentRecord } from "./document-rules.ts";
 import { placeHoldRefusal, retentionRefusal } from "./file-approval.ts";
 import { allowedDocumentTypes } from "./document-categories.ts";
 import { appToday } from "./app-date.ts";
 import { loadOrgLocale } from "./organisation-locale.ts";
 import type { ServiceClient } from "./service-client.ts";
-import { applyOwnScope, fileCanEdit, fileSeen, loadReach, placeFor, placeHold, registerFor } from "./document-access-load.ts";
-import { VIEW_ONLY, type Reach } from "./document-access.ts";
+import { fileCanEdit, placeFor, placeHold, registerFor } from "./document-access-load.ts";
+import { VIEW_ONLY } from "./document-access.ts";
 import { selectAllRows } from "./paging.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
 import { checkOutRefusal, liveCheckout, type Checkout } from "./document-checkout.ts";
@@ -32,7 +32,7 @@ export interface DocumentAccessDenial {
 }
 
 export interface DocumentEntityConfig {
-  /** e.g. "engagement_documents" */
+  /** Where each version is a row: "file_versions" for a client's and an engagement's files. */
   table: string;
   /** e.g. "engagement_id" */
   idColumn: string;
@@ -65,28 +65,41 @@ const columnsFor = (cfg: Pick<DocumentEntityConfig, "record">) =>
   cfg.record === "feature_request" ? DOCUMENT_COLUMNS : DOCUMENT_COLUMNS + APPROVAL_COLUMNS;
 // The register has every column the list needs but the storage path.
 const LIST_COLUMNS = (DOCUMENT_COLUMNS + APPROVAL_COLUMNS).replace(" storage_path,", "");
+// A client's and an engagement's versions name their file by file_id; a feature request's by family_id.
+const familyColumn = (cfg: Pick<DocumentEntityConfig, "record">) => (cfg.record === "feature_request" ? "family_id" : "file_id");
+
+/** A unique index said no: a name already live in the place, or two versions numbered at once. */
+export function clashOf(error: unknown): "name" | "version" | null {
+  const e = error as { code?: string; message?: string; details?: string } | null;
+  if (e?.code !== "23505") return null;
+  return `${e.message ?? ""} ${e.details ?? ""}`.includes("files_live_name") ? "name" : "version";
+}
 
 /**
  * Whether another file already has this name where one would go (a record, and
- * a folder or none). Names are compared on each family's latest live version,
+ * a folder or none). Names are compared on each file's latest live version,
  * ignoring case; `familyId` is the file being named, which doesn't clash with
- * itself. Every file counts, seen or not, since the name is the place's.
+ * itself. Every file counts, seen or not, since the name is the place's. The
+ * files_live_name index holds to the same rule when the row is written.
  */
 export async function fileNameTaken(
   serviceClient: ServiceClient,
-  cfg: Pick<DocumentEntityConfig, "table" | "idColumn">,
+  cfg: Pick<DocumentEntityConfig, "record">,
   entityId: string,
   folderId: string | null,
   name: string,
   familyId: string | null,
 ): Promise<boolean> {
-  const { data, error } = await selectAllRows(() => {
-    const q = serviceClient.from(cfg.table).select("id, family_id, file_name, version").eq(cfg.idColumn, entityId).is("archived_at", null);
-    return (folderId ? q.eq("folder_id", folderId) : q.is("folder_id", null)).order("id");
-  });
+  // ilike with its wildcards escaped matches the name whatever its case.
+  const exact = name.trim().replace(/[\\%_]/g, (c) => `\\${c}`);
+  let q = serviceClient.from("files").select("id, file_name, version").is("archived_at", null).ilike("file_name", exact);
+  if (folderId) q = q.eq("folder_id", folderId);
+  else if (cfg.record === "client") q = q.eq("client_id", entityId).is("engagement_id", null).is("folder_id", null);
+  else q = q.eq("engagement_id", entityId).is("folder_id", null);
+  const { data, error } = await q.limit(10);
   if (error) throw error;
   return fileNameClash(
-    data.map((f) => ({ familyId: String(f.family_id), fileName: String(f.file_name), version: Number(f.version ?? 1) })),
+    ((data ?? []) as Record<string, unknown>[]).map((f) => ({ familyId: String(f.id), fileName: String(f.file_name), version: Number(f.version ?? 1) })),
     name,
     familyId,
   );
@@ -140,21 +153,25 @@ async function readDocument(
   cfg: DocumentEntityConfig,
   documentId: string,
 ): Promise<{ doc: DocumentRow | null; error: unknown }> {
-  const { data, error } = await ctx.serviceClient
-    .from(cfg.table)
-    .select(`${columnsFor(cfg)}, ${cfg.idColumn}`)
+  if (cfg.record === "feature_request") {
+    const { data, error } = await ctx.serviceClient
+      .from(cfg.table)
+      .select(`${columnsFor(cfg)}, ${cfg.idColumn}`)
+      .eq("id", documentId)
+      .maybeSingle();
+    if (error || !data) return { doc: null, error };
+    return { doc: data as DocumentRow, error: null };
+  }
+  // A file the caller doesn't see reads as not there, for every handler below.
+  const { data, error } = await registerFor(ctx.serviceClient, ctx.callerId, `${LIST_COLUMNS}, record_id`)
+    .eq("record", cfg.record)
     .eq("id", documentId)
     .maybeSingle();
   if (error || !data) return { doc: null, error };
-  // A file the caller doesn't see reads as not there, for every handler below.
-  if (cfg.record !== "feature_request") {
-    try {
-      if (!(await fileSeen(ctx.serviceClient, ctx.callerId, cfg.record, documentId))) return { doc: null, error: null };
-    } catch (seenError) {
-      return { doc: null, error: seenError };
-    }
-  }
-  return { doc: data as DocumentRow, error: null };
+  const { data: stored, error: storedError } = await ctx.serviceClient.from(cfg.table).select("storage_path").eq("id", documentId).maybeSingle();
+  if (storedError || !stored) return { doc: null, error: storedError };
+  const row = data as Record<string, unknown>;
+  return { doc: { ...row, storage_path: String(stored.storage_path), [cfg.idColumn]: row.record_id } as DocumentRow, error: null };
 }
 
 /**
@@ -176,18 +193,17 @@ async function fileEditRefusal(ctx: DocumentHandlerContext, cfg: DocumentEntityC
 /**
  * What Documents read gives the caller of a client's or engagement's files, so
  * a record's own list and links show no more than the Documents page does.
- * `reach` is set at Own: then only their uploads and what they are added to or
- * shared. A feature request's files are not under Documents and pass.
+ * `own` is set at Own: then only the files they started and what they are
+ * added to or shared. A feature request's files are not under Documents and pass.
  */
 async function documentsReadScope(
   ctx: DocumentHandlerContext,
   cfg: Pick<DocumentEntityConfig, "record">,
-): Promise<{ denied: DocumentAccessDenial } | { reach: Reach | null }> {
-  if (cfg.record === "feature_request") return { reach: null };
+): Promise<{ denied: DocumentAccessDenial } | { own: boolean }> {
+  if (cfg.record === "feature_request") return { own: false };
   const perm = await requirePermission(ctx.serviceClient, ctx.callerId, "Documents", "read");
   if (!perm.ok) return { denied: { error: perm.error, status: perm.status } };
-  if (perm.level !== LEVEL_OWN) return { reach: null };
-  return { reach: await loadReach(ctx.serviceClient, ctx.callerId, await callerTeams(ctx.serviceClient, ctx.callerId)) };
+  return { own: perm.level === LEVEL_OWN };
 }
 
 /** The file as its history names it. */
@@ -226,8 +242,9 @@ export async function handleListDocuments(
       return ctx.serviceClient.from(cfg.table).select(columnsFor(cfg)).eq(cfg.idColumn, entityId)
         .order("created_at", { ascending: false }).order("id");
     }
-    const q = registerFor(ctx.serviceClient, ctx.callerId, LIST_COLUMNS).eq("record", cfg.record).eq("record_id", entityId);
-    return (scope.reach ? applyOwnScope(q, ctx.callerId, scope.reach) : q).order("created_at", { ascending: false }).order("id");
+    return registerFor(ctx.serviceClient, ctx.callerId, LIST_COLUMNS, undefined, scope.own)
+      .eq("record", cfg.record).eq(cfg.record === "client" ? "client_id" : "engagement_id", entityId)
+      .order("created_at", { ascending: false }).order("id");
   });
 
   if (error) return internalError(request, error, `list ${cfg.entityLabel} documents`);
@@ -322,9 +339,9 @@ export async function handleDocumentUrl(
   if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
 
   // At Documents Own, a file outside the caller's uploads and reach reads as not there.
-  if (scope.reach) {
-    const own = registerFor(ctx.serviceClient, ctx.callerId, "id", { count: "exact", head: true }).eq("record", cfg.record).eq("id", documentId);
-    const { count, error: ownError } = await applyOwnScope(own, ctx.callerId, scope.reach);
+  if (scope.own) {
+    const { count, error: ownError } = await registerFor(ctx.serviceClient, ctx.callerId, "id", { count: "exact", head: true }, true)
+      .eq("record", cfg.record).eq("id", documentId);
     if (ownError) return internalError(request, ownError, `read ${cfg.entityLabel} document`);
     if (!count) return jsonResponse({ error: "Document not found." }, request, 404);
   }
@@ -492,7 +509,7 @@ export async function handleRegisterDocument(
     const { data: top, error: topError } = await serviceClient
       .from(cfg.table)
       .select("version")
-      .eq("family_id", source.family_id)
+      .eq(familyColumn(cfg), source.family_id)
       .order("version", { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -544,34 +561,42 @@ export async function handleRegisterDocument(
   );
 
   const m = metadata.value;
-  const { data: inserted, error: insertError } = await serviceClient
-    .from(cfg.table)
-    .insert({
-      [cfg.idColumn]: entityId,
-      file_name: fileName,
-      content_type: contentType,
-      size_bytes: storedSize,
-      storage_path: path,
-      uploaded_by: callerId,
-      document_type: m.documentType,
-      status: m.status,
-      reference: m.reference,
-      effective_from: m.effectiveFrom,
-      effective_to: m.effectiveTo,
-      note: m.note,
-      ...(cfg.record === "feature_request" ? {} : { custom: m.custom }),
-      ...(family ? { family_id: family.familyId, version: family.version } : {}),
-      ...(folderId ? { folder_id: folderId } : {}),
-    })
-    .select("id, family_id")
-    .single();
+  const version = {
+    file_name: fileName,
+    content_type: contentType,
+    size_bytes: storedSize,
+    storage_path: path,
+    uploaded_by: callerId,
+    document_type: m.documentType,
+    status: m.status,
+    reference: m.reference,
+    effective_from: m.effectiveFrom,
+    effective_to: m.effectiveTo,
+    note: m.note,
+  };
+  // A client's or engagement's file and its version are filed together, the number worked out there.
+  const { data: inserted, error: insertError } = cfg.record === "feature_request"
+    ? await serviceClient
+      .from(cfg.table)
+      .insert({ [cfg.idColumn]: entityId, ...version, ...(family ? { family_id: family.familyId, version: family.version } : {}) })
+      .select("id, family_id")
+      .single()
+    : await serviceClient.rpc("insert_document", {
+      p_record: cfg.record,
+      p_record_id: entityId,
+      p_folder: folderId,
+      p_family: family?.familyId ?? null,
+      p_row: { ...version, custom: m.custom },
+    });
 
   if (insertError || !inserted?.id) {
     // Don't leave the object orphaned in the bucket if its row never landed.
     await serviceClient.storage.from(cfg.bucket).remove([path]);
-    // Two new versions of one file at once: the (family, version) key refuses
+    // A name already live here: another file filed at the same moment, or a version that renames it.
+    if (clashOf(insertError) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
+    // Two new versions of one file at once: the (file, version) key refuses
     // the second rather than numbering both the same.
-    if ((insertError as { code?: string } | null)?.code === "23505") {
+    if (clashOf(insertError) === "version") {
       return jsonResponse({ error: "Someone else added a version of this file just now. Try again." }, request, 409);
     }
     return internalError(request, insertError, `${cfg.entityLabel} document insert`);
@@ -781,7 +806,7 @@ export async function handleRestoreDocument(
   // Coming back as its family's latest version, it takes its name back, so nothing else here may have it.
   if (cfg.record !== "feature_request") {
     const { data: later, error: laterError } = await ctx.serviceClient
-      .from(cfg.table).select("id").eq("family_id", doc.family_id).is("archived_at", null).gt("version", doc.version).limit(1);
+      .from(cfg.table).select("id").eq(familyColumn(cfg), doc.family_id).is("archived_at", null).gt("version", doc.version).limit(1);
     if (laterError) return internalError(request, laterError, `read ${cfg.entityLabel} document versions`);
     try {
       const folderId = typeof doc.folder_id === "string" ? doc.folder_id : null;
@@ -797,6 +822,8 @@ export async function handleRestoreDocument(
     .from(cfg.table)
     .update({ archived_at: null, archived_by: null })
     .eq("id", documentId);
+  // Another file took the name between the check and now.
+  if (clashOf(restoreError) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
   if (restoreError) return internalError(request, restoreError, `restore ${cfg.entityLabel} document`);
   await logDocumentEvent(ctx.serviceClient, historyOf(cfg, doc), "restored", ctx.callerId);
 

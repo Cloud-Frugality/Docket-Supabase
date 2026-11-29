@@ -44,7 +44,7 @@ export async function clientRefusal(ctx: RecordContext, clientId: string, intent
 // delete names only the document.
 export function clientDocumentConfig(ctx: RecordContext): DocumentEntityConfig {
   return {
-    table: "client_documents",
+    table: "file_versions",
     idColumn: "client_id",
     bucket: "client-documents",
     entityLabel: "client",
@@ -116,7 +116,7 @@ export async function recordPlaceError(ctx: RecordContext, kind: "client" | "eng
 // short-lived signed URL minted after the permission check.
 export function engagementDocumentConfig(ctx: RecordContext): DocumentEntityConfig {
   return {
-    table: "engagement_documents",
+    table: "file_versions",
     idColumn: "engagement_id",
     bucket: "engagement-documents",
     entityLabel: "engagement",

@@ -367,15 +367,13 @@ async function handleDeleteClient(
 
   // The rows cascade with the client but the storage objects don't. Paged,
   // because an unranged read stops at 1,000 and the rest would be left in storage.
-  const FILE_COLUMNS = "storage_path, on_hold, retain_until";
+  // Every version of every file under the client, its engagements' included: a file's client is always set.
   const documents = await selectAllRows(() =>
-    ctx.serviceClient.from("client_documents").select(FILE_COLUMNS).eq("client_id", clientId).order("id")
+    ctx.serviceClient.from("file_versions").select("id, storage_path, on_hold, retain_until, files!inner(client_id, engagement_id)")
+      .eq("files.client_id", clientId).order("id")
   );
   const engagementRows = await selectAllRows(() => ctx.serviceClient.from("engagements").select("id, on_hold").eq("client_id", clientId).order("id"));
-  const engagementDocuments = await selectForIds(engagementRows.data.map((e) => String(e.id)), (chunk) =>
-    ctx.serviceClient.from("engagement_documents").select(FILE_COLUMNS).in("engagement_id", chunk).order("id")
-  );
-  const readError = documents.error ?? engagementRows.error ?? engagementDocuments.error;
+  const readError = documents.error ?? engagementRows.error;
   if (readError) return internalError(request, readError, "read client files");
   const heldEngagements = engagementRows.data.filter((e) => e.on_hold === true).length;
   if (heldEngagements > 0) {
@@ -387,7 +385,7 @@ async function handleDeleteClient(
   // A held or retained file keeps its client: the database would refuse the
   // delete anyway, so say why first.
   const today = appToday(new Date(), (await loadOrgLocale(ctx.serviceClient)).timeZone);
-  const kept = [...documents.data, ...engagementDocuments.data]
+  const kept = documents.data
     .filter((d) => retentionRefusal({ onHold: d.on_hold === true, retainUntil: typeof d.retain_until === "string" ? d.retain_until : null }, today)).length;
   if (kept > 0) {
     return jsonResponse({
@@ -399,15 +397,17 @@ async function handleDeleteClient(
   if (error) {
     return internalError(request, error);
   }
-  await removeStored(ctx.serviceClient, "client-documents", documents.data.map((d) => String(d.storage_path)));
-  await removeStored(ctx.serviceClient, "engagement-documents", engagementDocuments.data.map((d) => String(d.storage_path)));
+  // A client's own files are in one bucket, its engagements' in another.
+  const onEngagement = (d: Record<string, unknown>) => typeof (d.files as Record<string, unknown> | null)?.engagement_id === "string";
+  await removeStored(ctx.serviceClient, "client-documents", documents.data.filter((d) => !onEngagement(d)).map((d) => String(d.storage_path)));
+  await removeStored(ctx.serviceClient, "engagement-documents", documents.data.filter(onEngagement).map((d) => String(d.storage_path)));
   await logAdminEvent(ctx.serviceClient, {
     actor: ctx.callerId,
     action: "client_deleted",
     targetKind: "client",
     targetId: clientId,
     teamId: typeof client.team_id === "string" ? client.team_id : null,
-    detail: { name: client.name, files: documents.data.length + engagementDocuments.data.length },
+    detail: { name: client.name, files: documents.data.length },
   });
 
   return jsonResponse({ message: "Client deleted." }, request);
