@@ -20,6 +20,7 @@ import { parseCategoryFields, storedFields } from "../_shared/document-fields.ts
 import { allowedDocumentTypes } from "../_shared/document-categories.ts";
 import { isFormKind, parseOrganisationFields, parseTeamFields, type FormKind } from "../_shared/form-fields.ts";
 import { loadFormFields } from "../_shared/form-field-sets.ts";
+import { parseListColumns, storedListColumns } from "../_shared/list-columns.ts";
 import { changedKeys, logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
 import { draftRuleRight, parseGroupName, parseRetentionYears, RULE_SCOPES, type RuleScope } from "../_shared/file-approval.ts";
 import {
@@ -493,10 +494,10 @@ Deno.serve((request) =>
 
     const { data: teams, error: teamErr } = globalAdmin
       ? await selectAllRows(() =>
-        serviceClient.from("teams").select("id, name, country_code, is_active, created_at, default_entity_id, business_unit_id, default_currency, email, legal_entities(registered_name)").order("name")
+        serviceClient.from("teams").select("id, name, country_code, is_active, created_at, default_entity_id, business_unit_id, default_currency, email, list_columns, legal_entities(registered_name)").order("name")
       )
       : await selectForIds([...myRole.keys()], (chunk) =>
-        serviceClient.from("teams").select("id, name, country_code, is_active, created_at, default_entity_id, business_unit_id, default_currency, email, legal_entities(registered_name)").in("id", chunk).order("name")
+        serviceClient.from("teams").select("id, name, country_code, is_active, created_at, default_entity_id, business_unit_id, default_currency, email, list_columns, legal_entities(registered_name)").in("id", chunk).order("name")
       );
     if (teamErr) return internalError(request, teamErr, "teams");
 
@@ -570,6 +571,8 @@ Deno.serve((request) =>
           defaultCurrency: String(t.default_currency ?? ""),
           email: String(t.email ?? ""),
           approvers: (approvers.get(String(t.id)) ?? []).sort((a, b) => a.name.localeCompare(b.name)),
+          // The columns its file lists start with; null is Docket's usual.
+          listColumns: storedListColumns(t.list_columns),
           isActive: t.is_active !== false,
           createdAtUtc: t.created_at,
           myRole: myRole.get(t.id as string) ?? null,
@@ -1117,6 +1120,23 @@ Deno.serve((request) =>
     return jsonResponse({ message: "Team settings saved." }, request);
   };
 
+  // POST { teamId, columns }: the columns the team's file lists start with,
+  // or null for Docket's usual. Its team admins keep them, as global admins can.
+  const saveListColumns = async (): Promise<Response> => {
+    const teamId = typeof payload.teamId === "string" ? payload.teamId : "";
+    if (!isUuid(teamId)) return jsonResponse({ error: "A valid team id is required." }, request, 400);
+    if (!canManageMembers(globalAdmin, await roleInTeam(serviceClient, teamId, callerId))) {
+      return jsonResponse({ error: "Only a team admin or a global admin can change this team's columns." }, request, 403);
+    }
+    const parsed = parseListColumns(payload.columns);
+    if (!parsed.ok) return jsonResponse({ error: parsed.error }, request, 400);
+    const { data, error } = await serviceClient.from("teams").update({ list_columns: parsed.columns }).eq("id", teamId).select("id").maybeSingle();
+    if (error) return internalError(request, error, "team columns");
+    if (!data) return jsonResponse({ error: "Team not found." }, request, 404);
+    await history({ action: "team_settings_saved", targetKind: "team", targetId: teamId, teamId, detail: { listColumns: parsed.columns } });
+    return jsonResponse({ message: "Columns saved." }, request);
+  };
+
   // Document categories: global admins keep the list. One that files use is
   // switched off rather than deleted, so no file loses its type.
   const saveDocumentCategory = async (): Promise<Response> => {
@@ -1478,6 +1498,7 @@ Deno.serve((request) =>
     delete_our_entity: deleteOurEntity,
     save_team_settings: saveTeamSettings,
     save_form_fields: saveFormFields,
+    save_list_columns: saveListColumns,
   };
   const run = Object.hasOwn(MUTATIONS, action) ? MUTATIONS[action] : undefined;
   if (!run) return jsonResponse({ error: `Unknown action: ${action}` }, request, 400);
