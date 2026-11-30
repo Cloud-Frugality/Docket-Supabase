@@ -184,6 +184,9 @@ function toDocument(row: Row, names: Map<string, string>) {
     updatedAtUtc: row.updated_at ?? null,
     updatedByDisplayName: nameOf(row.updated_by),
     approvalState: row.approval_state ?? "none",
+    // When it was sent for approval and by whom, so Home can say how long it has waited.
+    submittedAtUtc: row.submitted_at ?? null,
+    submittedByDisplayName: nameOf(row.submitted_by),
     onHold: row.on_hold === true,
     retainUntil: row.retain_until ?? null,
     folderId: row.folder_id ?? null,
@@ -251,6 +254,13 @@ async function standings(
 
 
 /** Where one file stands for the caller: only a waiting file has a standing. */
+/** Who a file would go to if it were sent now, as `loadRouting` would route it. */
+async function routingPreview(serviceClient: ServiceClient, row: Row): Promise<Routing | null> {
+  const org = await serviceClient.from("organisations").select("allow_self_approval").order("created_at").limit(1).maybeSingle();
+  if (org.error) throw org.error;
+  return (await loadRouting(serviceClient, [row], org.data?.allow_self_approval === true)).get(String(row.id)) ?? null;
+}
+
 async function standingOn(serviceClient: ServiceClient, callerId: string, row: Row): Promise<Standing | null> {
   if (row.approval_state !== "pending") return null;
   const caller = await callerTeams(serviceClient, callerId);
@@ -438,6 +448,10 @@ async function handleFolders(reader: Reader, request: Request, params: URLSearch
   ]);
   if (error ?? files.error) return internalError(request, error ?? files.error, "document folders");
   const inFolder = new Map(((files.data ?? []) as Row[]).map((f) => [String(f.folder_id), Number(f.files ?? 0)]));
+  // Whether each is shared, told only to those who may see its shares, as a file's mark is.
+  const marks = await serviceClient.rpc("folder_marks_for", { p_user: reader.callerId, p_folders: ((data ?? []) as Row[]).map((f) => f.id) });
+  if (marks.error) return internalError(request, marks.error, "folder marks");
+  const shared = new Set(((marks.data ?? []) as Row[]).filter((m) => m.shared === true).map((m) => String(m.folder_id)));
   return jsonResponse({
     folders: ((data ?? []) as Row[])
       .map((f) => ({
@@ -445,6 +459,7 @@ async function handleFolders(reader: Reader, request: Request, params: URLSearch
         parentId: f.parent_id ?? null,
         name: f.name,
         restricted: f.restricted === true,
+        shared: shared.has(String(f.id)),
         files: inFolder.get(String(f.id)) ?? 0,
         custom: f.custom && typeof f.custom === "object" ? f.custom : {},
       })),
@@ -631,6 +646,15 @@ async function handleApproval(reader: Reader, request: Request, params: URLSearc
   if (given.error) return internalError(request, given.error, "read approvals");
   const right = standing?.right ?? null;
   const routing = standing?.routing ?? null;
+  // A file not yet waiting: who it would go to, worked out by the same routing a sent one uses.
+  let sendsTo: Routing | null = null;
+  if (row.approval_state !== "pending") {
+    try {
+      sendsTo = await routingPreview(serviceClient, row);
+    } catch (routingError) {
+      return internalError(request, routingError, "approval routing");
+    }
+  }
   const mine = row.uploaded_by === callerId;
   // At Own: files they started, what they reach, and one waiting on their decision.
   if (readLevel < LEVEL_ALL && row.file_uploaded_by !== callerId && !right?.ok && !pathInReach(row.path, reader.reach)) {
@@ -641,6 +665,7 @@ async function handleApproval(reader: Reader, request: Request, params: URLSearc
   const names = await buildDisplayNameMap(serviceClient, new Set([
     ...PEOPLE_COLUMNS.map((c) => row[c]).filter((id): id is string => typeof id === "string"),
     ...(routing?.pool ?? []),
+    ...(sendsTo?.pool ?? []),
     ...approvedIds,
     ...(standing?.givesFor ? [standing.givesFor] : []),
   ]));
@@ -676,6 +701,13 @@ async function handleApproval(reader: Reader, request: Request, params: URLSearc
         .sort(byName),
       // The approvals a settled file gathered, where everyone was asked.
       approvedByNames: row.approval_state === "approved" ? approvedIds.map((id) => names.get(id) ?? "Unknown").sort() : [],
+      // Before it is sent: the group its rule names (null for the team's default approvers), whether all of
+      // them must approve, and who they are. An empty list means it would fall to the global admins.
+      sendsTo: sendsTo === null ? null : {
+        approverGroupName: sendsTo.groupName,
+        requiresAll: sendsTo.requiresAll,
+        approvers: sendsTo.pool.map((id) => names.get(id) ?? "Unknown").sort(),
+      },
       // Approve gives one approval; for the group settles it without the rest.
       canApprove: waitsOn(standing),
       canApproveForGroup: right?.ok === true && outstanding.some((id) => id !== standing?.givesFor),
