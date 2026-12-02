@@ -10,7 +10,9 @@ import { isUuid } from "./validation.ts";
 import { buildDisplayNameMap } from "./display-names.ts";
 import { appToday } from "./app-date.ts";
 import { loadOrgLocale, switchedOffError } from "./organisation-locale.ts";
-import { clashOf, fileNameTaken, handleDeleteDocument, handlePurgeDocument, handleRestoreDocument } from "./document-handlers.ts";
+import { clashOf, fileNameTaken, handleDeleteDocument, handlePurgeDocument, handleRestoreDocument, readCheckout } from "./document-handlers.ts";
+import { checkOutRefusal, liveCheckout } from "./document-checkout.ts";
+import { renameRefusal } from "./document-rename.ts";
 import { clientDocumentConfig, engagementDocumentConfig, type RecordContext } from "./record-documents.ts";
 import { documentStoragePath } from "./documents.ts";
 import { type BatchAction, type BatchItem } from "./document-list.ts";
@@ -437,6 +439,65 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
     `From ${row.record_name} to ${target.name}${folderName ? `, ${folderName}` : ""}. Approval starts again.`,
   );
   return jsonResponse({ message: "Document moved." }, request);
+}
+
+/**
+ * POST { record, documentId, fileName }: give a file a new name. Its latest
+ * version takes it, as that is the name the file goes by; older versions keep
+ * the names they had. The kind of file stays: only the part before the ending
+ * changes. Asked for by the File Explorer drive, where renaming is everyday.
+ */
+export async function handleRenameDocument(ctx: MutationContext): Promise<Response> {
+  const { serviceClient, callerId, request, payload } = ctx;
+  const perm = await requirePermission(serviceClient, callerId, ENTITY, "write");
+  if (!perm.ok) return jsonResponse({ error: perm.error }, request, perm.status);
+  const file = await namedFile(ctx);
+  if (file instanceof Response) return file;
+  const { row } = file;
+  // At Own, as with moving: only a file whose first version they uploaded.
+  if (perm.level < LEVEL_ALL && row.file_uploaded_by !== callerId) {
+    return jsonResponse({ error: "You can only rename files you uploaded." }, request, 403);
+  }
+  if (row.archived_at) return jsonResponse({ error: "A file in the recycle bin can't be renamed." }, request, 400);
+  const viewOnly = await viewOnlyRefusal(ctx, row);
+  if (viewOnly) return viewOnly;
+  const placeHeld = await placeHeldRefusal(ctx, row);
+  if (placeHeld) return placeHeld;
+
+  const { data: latest, error: latestError } = await serviceClient
+    .from("files").select("file_name, latest_version_id, folder_id").eq("id", row.family_id).maybeSingle();
+  if (latestError) return internalError(request, latestError, "read document versions");
+  if (!latest?.latest_version_id) return jsonResponse({ error: "Document not found." }, request, 404);
+  const name = typeof payload.fileName === "string" ? payload.fileName.trim() : "";
+  const refusal = renameRefusal(String(latest.file_name), name);
+  if (refusal) return jsonResponse({ error: refusal }, request, 400);
+  if (name === latest.file_name) return jsonResponse({ message: "Document renamed." }, request);
+
+  // Someone else has said they are editing it.
+  try {
+    const live = liveCheckout(await readCheckout(serviceClient, String(row.family_id)), new Date());
+    if (live) {
+      const { timeZone, dateFormat } = await loadOrgLocale(serviceClient);
+      const busy = checkOutRefusal(callerId, live, timeZone, dateFormat);
+      if (busy) return jsonResponse({ error: busy }, request, 409);
+    }
+  } catch (checkoutError) {
+    return internalError(request, checkoutError, "read check-out");
+  }
+  try {
+    const folder = typeof latest.folder_id === "string" ? latest.folder_id : null;
+    if (await fileNameTaken(serviceClient, REGISTER[String(row.record)], String(row.record_id), folder, name, String(row.family_id))) {
+      return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
+    }
+  } catch (nameError) {
+    return internalError(request, nameError, "check document name");
+  }
+
+  const { error } = await serviceClient.from("file_versions").update({ file_name: name }).eq("id", latest.latest_version_id);
+  if (clashOf(error) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
+  if (error) return internalError(request, error, "rename document");
+  await logDocumentEvent(serviceClient, { ...row, file_name: name }, "renamed", callerId, `From ${latest.file_name}`);
+  return jsonResponse({ message: "Document renamed." }, request);
 }
 
 /**
