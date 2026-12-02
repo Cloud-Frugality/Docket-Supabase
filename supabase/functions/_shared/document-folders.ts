@@ -23,3 +23,19 @@ export function folderDeleteRefusal(contents: { folders: number; files: number; 
   if (contents.removedFiles > 0) return "This folder still has files in the recycle bin. Restore or delete them first.";
   return null;
 }
+
+/**
+ * Why a folder can't move under `target`, or null when it can. `target` is null for the record itself;
+ * otherwise its record and the path down to it, the folder's own id last.
+ */
+export function folderMoveRefusal(
+  folder: { id: string; record: string; recordId: string },
+  target: { record: string; recordId: string; path: readonly string[] } | null,
+): string | null {
+  if (!target) return null;
+  if (target.record !== folder.record || target.recordId !== folder.recordId) {
+    return "A folder can only move within its own client or engagement. Move the files in it instead.";
+  }
+  if (target.path.includes(folder.id)) return "A folder can't go inside itself.";
+  return null;
+}

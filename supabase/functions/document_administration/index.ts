@@ -38,7 +38,7 @@ import {
   type ApprovalRight,
 } from "../_shared/file-approval.ts";
 import { loadRouting, type Routing } from "../_shared/approval-routing.ts";
-import { folderDeleteRefusal, parseFolderName } from "../_shared/document-folders.ts";
+import { folderDeleteRefusal, folderMoveRefusal, parseFolderName } from "../_shared/document-folders.ts";
 import { disposalTeams } from "../_shared/document-disposal.ts";
 import {
   accessSummary,
@@ -1292,6 +1292,40 @@ async function handleRenameFolder(ctx: MutationContext): Promise<Response> {
   return jsonResponse({ message: "Folder renamed." }, request);
 }
 
+/** POST { folderId, parentId | null }: move a folder and all that is in it under another folder of the same
+ *  client or engagement, or onto the record itself. Its path and lock follow from where it lands (triggers). */
+async function handleMoveFolder(ctx: MutationContext): Promise<Response> {
+  const { serviceClient, request, payload } = ctx;
+  const refused = await folderKeeperRefusal(ctx);
+  if (refused) return refused;
+  const folder = await namedFolder(ctx, payload.folderId);
+  if (folder instanceof Response) return folder;
+  const where = (row: Record<string, unknown>) =>
+    row.engagement_id ? { record: "engagement", recordId: String(row.engagement_id) } : { record: "client", recordId: String(row.client_id) };
+  const from = where(folder);
+  let parentId: string | null = null;
+  let target: { record: string; recordId: string; path: string[] } | null = null;
+  if (payload.parentId !== null && payload.parentId !== undefined) {
+    const parent = await namedFolder(ctx, payload.parentId);
+    if (parent instanceof Response) return parent;
+    const { data, error } = await serviceClient.from("document_folders").select("path").eq("id", parent.id).maybeSingle();
+    if (error) return internalError(request, error, "read folder");
+    parentId = String(parent.id);
+    target = { ...where(parent), path: ((data?.path ?? []) as unknown[]).map(String) };
+  } else {
+    // Onto the record itself, so the caller has to be able to change it.
+    const place = await namedPlace(ctx, from.record, from.recordId, "write");
+    if (place instanceof Response) return place;
+  }
+  const refusal = folderMoveRefusal({ id: String(folder.id), ...from }, target);
+  if (refusal) return jsonResponse({ error: refusal }, request, 400);
+  if ((folder.parent_id ?? null) === parentId) return jsonResponse({ message: "Folder moved." }, request);
+  const { error } = await serviceClient.from("document_folders").update({ parent_id: parentId }).eq("id", folder.id);
+  if (isDuplicate(error)) return jsonResponse({ error: SAME_NAME }, request, 409);
+  if (error) return internalError(request, error, "move folder");
+  return jsonResponse({ message: "Folder moved." }, request);
+}
+
 /** POST { folderId }: only an empty folder goes. A removed file still counts,
  *  so it comes back into its folder and under the folder's lock. */
 async function handleDeleteFolder(ctx: MutationContext): Promise<Response> {
@@ -1597,6 +1631,7 @@ const MUTATIONS: Record<string, (ctx: MutationContext) => Promise<Response>> = {
   extend_retention: handleExtendRetention,
   create_folder: handleCreateFolder,
   rename_folder: handleRenameFolder,
+  move_folder: handleMoveFolder,
   delete_folder: handleDeleteFolder,
   move_document: handleMoveDocument,
   rename_document: handleRenameDocument,
