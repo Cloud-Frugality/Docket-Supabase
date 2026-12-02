@@ -8,8 +8,8 @@ export type Terms = Record<TermKey, string>;
 export const DEFAULT_TERMS: Terms = {
   client: "Client",
   clients: "Clients",
-  engagement: "Engagement",
-  engagements: "Engagements",
+  engagement: "Project",
+  engagements: "Projects",
 };
 
 export const MAX_TERM = 30;
