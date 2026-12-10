@@ -1,5 +1,6 @@
 import type { ServiceClient } from "./service-client.ts";
 import { checkoutCutoff } from "./document-checkout.ts";
+import { logDocumentEvent } from "./document-events-log.ts";
 
 /** Removed versions deleted in one call to the database. */
 const BATCH = 500;
@@ -138,6 +139,40 @@ export async function sweepCheckouts(serviceClient: ServiceClient, now: Date): P
     return (data ?? []).length;
   } catch (error) {
     console.error("check-out sweep", error);
+    return 0;
+  }
+}
+
+/** What a file is told when its check could not be finished. */
+export const UNCHECKED = "This file could not be checked. Upload it again.";
+
+/**
+ * Settles the files of bulk uploads that were left "still being checked" with
+ * no job to check them: the job was given up on, or never queued. Each is
+ * refused as a file that fails a check is (refuse_unchecked_uploads picks
+ * them: waiting fifteen minutes, named by no job that waits or runs), its
+ * stored object goes and its history says so. Returns how many; a failure is
+ * logged and counts as none.
+ */
+export async function settleUnchecked(serviceClient: ServiceClient): Promise<number> {
+  try {
+    const { data, error } = await serviceClient.rpc("refuse_unchecked_uploads", { p_note: UNCHECKED, p_limit: 200 });
+    if (error) throw error;
+    const rows = (data ?? []) as Record<string, unknown>[];
+    for (const record of ["client", "engagement"]) {
+      const paths = rows.filter((r) => r.record === record).map((r) => String(r.path));
+      if (paths.length === 0) continue;
+      // Unread, they are never opened: the stored objects go, as a refused file's does.
+      const { error: removeError } = await serviceClient.storage.from(`${record}-documents`).remove(paths);
+      if (removeError) console.error(`unchecked uploads: ${paths.length} stored files left behind`, removeError.message);
+    }
+    // No actor: nobody refused them.
+    for (const r of rows) {
+      await logDocumentEvent(serviceClient, { record: r.record, id: r.version_id, family_id: r.family_id, file_name: r.name }, "refused", null, UNCHECKED);
+    }
+    return rows.length;
+  } catch (error) {
+    console.error("unchecked uploads", error);
     return 0;
   }
 }

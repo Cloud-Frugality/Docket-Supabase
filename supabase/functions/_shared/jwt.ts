@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.111.0";
-import { isAal2, isActiveStatus } from "./aal.ts";
+import { isAal2, isActiveStatus, readSessionId } from "./aal.ts";
 import type { ServiceClient } from "./service-client.ts";
 
 export interface AuthResult {
@@ -77,14 +77,20 @@ export async function assertAuthorizedCaller(
   });
 
   // A token outlives the login it was issued to: someone disabled since then
-  // still holds a good one, so the profile is asked on every request.
-  const { data: profile, error: profileError } = await serviceClient.from("profiles").select("status").eq("id", callerId).maybeSingle();
-  if (profileError) {
-    console.error("caller status:", profileError.message);
+  // still holds a good one, and so does whoever copied one before its owner
+  // signed out. So every request asks, in one trip, whether the profile is
+  // active and whether the token's session is still there.
+  const { data: gate, error: gateError } = await serviceClient.rpc("caller_gate", { p_user: callerId, p_session: readSessionId(accessToken) || null });
+  if (gateError) {
+    console.error("caller gate:", gateError.message);
     return { ok: false as const, status: 500, error: "Unable to check your account. Try again." };
   }
-  if (!isActiveStatus(profile?.status)) {
+  const { status, session } = (gate ?? {}) as { status?: unknown; session?: unknown };
+  if (!isActiveStatus(status)) {
     return { ok: false as const, status: 403, error: "Your account is disabled. Ask an administrator to enable it." };
+  }
+  if (session !== true) {
+    return { ok: false as const, status: 401, error: "Unauthorized." };
   }
 
   return {

@@ -93,3 +93,14 @@ export function parseCheckoutNote(raw: unknown): { value: string | null } | { er
 export function checkoutMarks(callerId: string, live: Checkout | null): { checkedOutBy: string | null; checkedOutByMe: boolean } {
   return { checkedOutBy: live?.byName ?? null, checkedOutByMe: live?.by === callerId };
 }
+
+/**
+ * Why the caller can't check a file out, by their access role, or null. It is for whoever can add a
+ * version, which goes through the file's client or engagement: write on it, and at Own one that is
+ * theirs (a client they created, an engagement of a team of theirs).
+ */
+export function checkOutRightRefusal(recordWriteLevel: number, recordIsTheirs: boolean): string | null {
+  return recordWriteLevel >= 2 || (recordWriteLevel > 0 && recordIsTheirs)
+    ? null
+    : "Only someone who can add a version to this file can check it out.";
+}

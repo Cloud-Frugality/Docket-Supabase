@@ -13,15 +13,33 @@ export function parseFolderName(raw: unknown): { ok: true; name: string } | { ok
   return { ok: true, name };
 }
 
+/** The most file versions a folder delete sends to the recycle bin in one request. */
+export const MAX_FOLDER_DELETE_VERSIONS = 500;
+
 /**
- * Why a folder can't be deleted yet, or null when it is empty. A removed file
- * still counts: deleting its folder would drop it onto the record, and a
- * restore would bring it back outside the folder's lock.
+ * Why a folder can't be deleted, or null when it can. Folders under it go with
+ * it, as they hold no documents themselves, and files in the recycle bin never
+ * count: they move up to the folder's parent. Live files under it, at any level,
+ * keep it unless the organisation's `withFiles` is on: then they go to the
+ * recycle bin with it. `versions` is how many live versions are under it.
  */
-export function folderDeleteRefusal(contents: { folders: number; files: number; removedFiles: number }): string | null {
-  if (contents.folders > 0 || contents.files > 0) return "Move or delete what is in this folder first.";
-  if (contents.removedFiles > 0) return "This folder still has files in the recycle bin. Restore or delete them first.";
+export function folderDeleteRefusal(contents: { folders: number; files: number; versions: number }, withFiles: boolean): string | null {
+  if (!withFiles) return contents.files > 0 ? "Move or delete the files in this folder first." : null;
+  if (contents.versions > MAX_FOLDER_DELETE_VERSIONS) {
+    return `This folder holds more than ${MAX_FOLDER_DELETE_VERSIONS} files. Delete some of them first, then the folder.`;
+  }
   return null;
+}
+
+/**
+ * What refuses deleting a folder whose files can't all go to the recycle bin:
+ * how many, and the first reason. `reasons` holds one reason a file. Null
+ * when every file can go.
+ */
+export function folderFilesRefusal(reasons: readonly string[]): string | null {
+  if (reasons.length === 0) return null;
+  const many = reasons.length === 1 ? "1 file in this folder can't" : `${reasons.length} files in this folder can't`;
+  return `${many} go to the recycle bin, so nothing was deleted. ${reasons[0]}`;
 }
 
 /**

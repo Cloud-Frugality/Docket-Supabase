@@ -1,4 +1,4 @@
-import { internalError, jsonResponse } from "../_shared/http.ts";
+import { internalError, jsonResponse, readPayload } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { isUuid } from "../_shared/validation.ts";
@@ -7,10 +7,12 @@ import {
   ARCHIVED_CLIENT,
   ARCHIVED_ENGAGEMENT,
   duplicateNameError,
+  editsEngagement,
   engagementArchiveError,
   engagementArchiveRefusal,
   engagementInputError,
   normalizeEngagementStatus,
+  switchedOffTypeRefusal,
 } from "../_shared/engagement-rules.ts";
 import { engagementsFor, placeFor, placesFor, teamParam } from "../_shared/document-access-load.ts";
 import { placeRefusal } from "../_shared/document-access.ts";
@@ -19,9 +21,9 @@ import { engagementDocumentConfig, getEngagement, recordPlaceError, type RecordC
 import { selectAllRows } from "../_shared/paging.ts";
 import { handleDeleteDocument as sharedDeleteDocument, handleDocumentUploadUrl as sharedDocumentUploadUrl, handleDocumentUploadUrls as sharedDocumentUploadUrls, handleRegisterDocuments as sharedRegisterDocuments, handleDocumentUrl as sharedDocumentUrl, handleListDocuments as sharedListDocuments, handlePurgeDocument as sharedPurgeDocument, handleRegisterDocument as sharedRegisterDocument, handleRestoreDocument as sharedRestoreDocument, handleUpdateDocument as sharedUpdateDocument } from "../_shared/document-handlers.ts";
 import { callerLevel, callerTeams, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
-import { BULK_ACTIONS, RATE_LIMIT_RESPONSE, takeBulkToken, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { BULK_ACTIONS, DOWNLOADS_AN_HOUR, RATE_LIMIT_RESPONSE, takeBulkToken, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { downloadCeilingReached } from "../_shared/admin-events.ts";
 import { isLiveEntityOf } from "../_shared/legal-entities.ts";
-import { isOffered } from "../_shared/list-links.ts";
 import { applyFolderTemplate } from "../_shared/folder-template-apply.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
 import { checkFormAnswers } from "../_shared/form-field-sets.ts";
@@ -36,11 +38,14 @@ import { checkFormAnswers } from "../_shared/form-field-sets.ts";
 
 /** The client and type an engagement points at exist and are usable; else
  *  the refusal message. A new engagement also needs its client's team active.
+ *  The type an engagement already has (`keptTypeId`) passes even if since
+ *  switched off, so an unrelated edit doesn't trip on it.
  *  Returns the client's team, which the engagement takes. */
 async function referencesError(
   serviceClient: ServiceClient,
   input: { clientId: string; engagementTypeId: string },
   creating: boolean,
+  keptTypeId: string | null = null,
 ): Promise<{ error: string; statusCode: number } | { teamId: string }> {
   const [client, type] = await Promise.all([
     serviceClient.from("clients").select("archived_at, team_id, teams(is_active)").eq("id", input.clientId).maybeSingle(),
@@ -53,40 +58,25 @@ async function referencesError(
   if (!client.data) return { error: "Client not found.", statusCode: 404 };
   if (client.data.archived_at) return { error: ARCHIVED_CLIENT, statusCode: 400 };
   if (!type.data) return { error: "That engagement type does not exist.", statusCode: 400 };
-  if (!type.data.is_active) return { error: "That engagement type is no longer in use.", statusCode: 400 };
+  const switchedOff = switchedOffTypeRefusal(type.data.is_active === true, input.engagementTypeId, keptTypeId);
+  if (switchedOff) return { error: switchedOff, statusCode: 400 };
   if (creating && (client.data.teams as { is_active?: unknown } | null)?.is_active === false) {
     return { error: "That client's team is inactive.", statusCode: 400 };
   }
   return { teamId: String(client.data.team_id) };
 }
 
-/** Why this type can't be used by this team, or null. Nothing listed for a
- *  type means every business unit. */
-async function typeOfferError(serviceClient: ServiceClient, typeId: string, teamId: string): Promise<string | null> {
-  const [links, team] = await Promise.all([
-    serviceClient.from("engagement_type_business_units").select("business_unit_id").eq("engagement_type_id", typeId),
-    serviceClient.from("teams").select("business_unit_id").eq("id", teamId).maybeSingle(),
-  ]);
-  if (links.error || team.error) return "Unable to check the engagement type against the team's business unit.";
-  const limit = (links.data ?? []).map((l: { business_unit_id: string }) => l.business_unit_id);
-  const unitId = typeof team.data?.business_unit_id === "string" ? team.data.business_unit_id : null;
-  return isOffered(limit, unitId) ? null : "That engagement type is not offered to that team's business unit.";
-}
-
-/** The entities an engagement names are live and on the right side: ours, and
- *  one of this client's. One it already names passes even if since switched
- *  off, so an unrelated edit doesn't trip on it. */
+/** The client entity an engagement names is one of this client's live ones.
+ *  One it already names passes even if since switched off, so an unrelated
+ *  edit doesn't trip on it. */
 async function entityChoiceError(
   serviceClient: ServiceClient,
   clientId: string,
-  fields: { ourEntityId: string; clientEntityId: string },
-  current: { our: string | null; theirs: string | null } = { our: null, theirs: null },
+  fields: { clientEntityId: string },
+  current: string | null = null,
 ): Promise<string | null> {
-  if (fields.ourEntityId && fields.ourEntityId !== current.our && !(await isLiveEntityOf(serviceClient, fields.ourEntityId, null))) {
-    return "That is not one of our live entities.";
-  }
   if (
-    fields.clientEntityId && fields.clientEntityId !== current.theirs &&
+    fields.clientEntityId && fields.clientEntityId !== current &&
     !(await isLiveEntityOf(serviceClient, fields.clientEntityId, clientId))
   ) {
     return "That entity is not one of this client's live entities.";
@@ -104,8 +94,7 @@ function fieldsFrom(payload: Record<string, unknown>) {
     countryCode: text("countryCode").toUpperCase(),
     reference: text("reference"),
     description: text("description"),
-    // Who the contract is between; "" means the default.
-    ourEntityId: text("ourEntityId"),
+    // The client's side of the contract; "" means the client's default.
     clientEntityId: text("clientEntityId"),
   };
 }
@@ -128,7 +117,7 @@ async function handleListEngagements(ctx: RecordContext, request: Request, url: 
     let query = engagementsFor(
       serviceClient,
       ctx.callerId,
-      "id, client_id, name, status, start_date, end_date, country_code, reference, description, created_at, created_by, engagement_type_id, team_id, restricted, on_hold, engagement_types!inner(name), teams!inner(name), clients!inner(archived_at), custom, our_entity_id, client_entity_id, our:legal_entities!engagements_our_entity_id_fkey(registered_name), theirs:legal_entities!engagements_client_entity_id_fkey(registered_name)",
+      "id, client_id, name, status, start_date, end_date, country_code, reference, description, created_at, created_by, engagement_type_id, team_id, restricted, on_hold, engagement_types!inner(name), teams!inner(name), clients!inner(archived_at), custom, client_entity_id, theirs:legal_entities!engagements_client_entity_id_fkey(registered_name)",
     )
       // Archived engagements are history, never listed.
       .is("archived_at", null);
@@ -145,11 +134,6 @@ async function handleListEngagements(ctx: RecordContext, request: Request, url: 
     return internalError(request, error);
   }
 
-  const userIds = new Set<string>();
-  for (const e of engagements) {
-    if (typeof e.created_by === "string" && e.created_by) userIds.add(e.created_by);
-  }
-  const displayNameById = await buildDisplayNameMap(serviceClient, userIds);
   const str = (value: unknown) => (typeof value === "string" ? value : "");
 
   return jsonResponse({
@@ -166,9 +150,7 @@ async function handleListEngagements(ctx: RecordContext, request: Request, url: 
       teamName: str((e.teams as { name?: unknown } | null)?.name),
       restricted: e.restricted === true,
       onHold: e.on_hold === true,
-      // Null: the team's default (ours) and the client's default (theirs).
-      ourEntityId: typeof e.our_entity_id === "string" ? e.our_entity_id : null,
-      ourEntityName: str((e.our as { registered_name?: unknown } | null)?.registered_name),
+      // Null: the client's default.
       clientEntityId: typeof e.client_entity_id === "string" ? e.client_entity_id : null,
       clientEntityName: str((e.theirs as { registered_name?: unknown } | null)?.registered_name),
       countryCode: str(e.country_code).trim(),
@@ -177,9 +159,6 @@ async function handleListEngagements(ctx: RecordContext, request: Request, url: 
       // Answers to the engagement form's own fields, by field key.
       custom: e.custom && typeof e.custom === "object" ? e.custom : {},
       createdAtUtc: str(e.created_at),
-      createdByDisplayName: typeof e.created_by === "string"
-        ? (displayNameById.get(e.created_by) ?? "Unknown")
-        : "Unknown",
     })),
   }, request);
 }
@@ -222,8 +201,6 @@ async function handleCreateEngagement(
   if (ctx.ownOnly && !ctx.teams.teamIds.includes(refs.teamId)) {
     return jsonResponse({ error: "That client is not one of your teams'." }, request, 403);
   }
-  const offerError = await typeOfferError(serviceClient, fields.engagementTypeId, refs.teamId);
-  if (offerError) return jsonResponse({ error: offerError }, request, 400);
   const entityError = await entityChoiceError(serviceClient, clientId, fields);
   if (entityError) return jsonResponse({ error: entityError }, request, 400);
   // Checked even when nothing is sent, since a field may be required.
@@ -253,7 +230,6 @@ async function handleCreateEngagement(
       end_date: fields.endDate,
       country_code: fields.countryCode,
       reference: fields.reference,
-      our_entity_id: fields.ourEntityId || null,
       client_entity_id: fields.clientEntityId || null,
       description: fields.description,
       custom: answers.values,
@@ -318,26 +294,19 @@ async function handleUpdateEngagement(
 
   const refused = await recordPlaceError(ctx, "engagement", engagementId, "write");
   if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
-  const refs = await referencesError(serviceClient, { clientId: existing.clientId, ...fields }, false);
-  if ("error" in refs) return jsonResponse({ error: refs.error }, request, refs.statusCode);
   const { data: chosen } = await serviceClient
-    .from("engagements").select("our_entity_id, client_entity_id, engagement_type_id, custom").eq("id", engagementId).maybeSingle();
-  // The type it already has stays allowed; a new type is held to the business unit's list.
-  if (chosen?.engagement_type_id !== fields.engagementTypeId) {
-    const offerError = await typeOfferError(serviceClient, fields.engagementTypeId, existing.teamId);
-    if (offerError) return jsonResponse({ error: offerError }, request, 400);
-  }
-  const entityError = await entityChoiceError(serviceClient, existing.clientId, fields, {
-    our: chosen?.our_entity_id ?? null,
-    theirs: chosen?.client_entity_id ?? null,
-  });
+    .from("engagements").select("client_entity_id, engagement_type_id, custom").eq("id", engagementId).maybeSingle();
+  const keptTypeId = typeof chosen?.engagement_type_id === "string" ? chosen.engagement_type_id : null;
+  const refs = await referencesError(serviceClient, { clientId: existing.clientId, ...fields }, false, keptTypeId);
+  if ("error" in refs) return jsonResponse({ error: refs.error }, request, refs.statusCode);
+  const entityError = await entityChoiceError(serviceClient, existing.clientId, fields, chosen?.client_entity_id ?? null);
   if (entityError) return jsonResponse({ error: entityError }, request, 400);
   // Not sent, its answers stay as they are, so an older app can still save.
   let custom: Record<string, string> | null = null;
   if (payload.custom !== undefined) {
     let answers;
     try {
-      answers = await checkFormAnswers(serviceClient, "engagement", existing.teamId, payload.custom, chosen?.custom);
+      answers = await checkFormAnswers(serviceClient, "engagement", existing.teamId, payload.custom, chosen?.custom, engagementId);
     } catch (fieldsError) {
       return internalError(request, fieldsError, "read engagement fields");
     }
@@ -352,7 +321,6 @@ async function handleUpdateEngagement(
     end_date: fields.endDate,
     country_code: fields.countryCode,
     reference: fields.reference,
-    our_entity_id: fields.ourEntityId || null,
     client_entity_id: fields.clientEntityId || null,
     description: fields.description,
     updated_at: new Date().toISOString(),
@@ -411,7 +379,8 @@ async function handleDeleteEngagement(
 /**
  * POST { engagementId, archived }: archive an engagement, or bring it back.
  * An archived one leaves every list; its files, their holds and retention
- * stay as they are. For whoever may change it, and its team's admins.
+ * stay as they are. For whoever may change it (Can edit and Engagements
+ * write), and its team's admins and global admins, who need only read it.
  */
 async function handleSetEngagementArchived(
   ctx: RecordContext,
@@ -433,9 +402,10 @@ async function handleSetEngagementArchived(
   if (unseen || !place) return jsonResponse({ error: unseen?.error ?? "Engagement not found." }, request, unseen?.status ?? 404);
   const existing = await getEngagement(ctx.serviceClient, engagementId);
   if ("error" in existing) return jsonResponse({ error: existing.error }, request, existing.statusCode);
+  const writeLevel = await callerLevel(ctx.serviceClient, ctx.callerId, "Engagements", "write");
   const refusal = engagementArchiveRefusal(ctx.teams, {
     teamId: existing.teamId,
-    canEdit: place.canEdit,
+    canEdit: editsEngagement(place.canEdit, writeLevel, ctx.teams.teamIds.includes(existing.teamId)),
     archived: existing.isArchived,
     clientArchived: existing.clientArchived,
   }, archive);
@@ -506,9 +476,9 @@ async function handleArchivedEngagements(ctx: RecordContext, request: Request, u
         // Null for one archived before this was kept.
         archivedByDisplayName: typeof e.archived_by === "string" ? (names.get(e.archived_by) ?? "Unknown") : null,
         // Bringing it back is set_archived.
-        canRestore: writeLevel > 0 && engagementArchiveRefusal(ctx.teams, {
+        canRestore: engagementArchiveRefusal(ctx.teams, {
           teamId,
-          canEdit: canEdit.has(String(e.id)),
+          canEdit: editsEngagement(canEdit.has(String(e.id)), writeLevel, ctx.teams.teamIds.includes(teamId)),
           archived: true,
           clientArchived,
         }, false) === null,
@@ -525,7 +495,9 @@ const MUTATIONS: Record<string, { permission: AccessAction; run: MutationRun }> 
   create: { permission: "write", run: handleCreateEngagement },
   update: { permission: "write", run: handleUpdateEngagement },
   delete: { permission: "delete", run: handleDeleteEngagement },
-  set_archived: { permission: "write", run: handleSetEngagementArchived },
+  // Read, not write: a team admin archives and restores their team's without
+  // Engagements write. The handler holds everyone else to write.
+  set_archived: { permission: "read", run: handleSetEngagementArchived },
   // Two-step signed-URL upload.
   document_upload_url: {
     permission: "write",
@@ -606,7 +578,7 @@ Deno.serve((request) =>
       return sharedListDocuments(ctx, engagementDocumentConfig(ctx), request, url.searchParams.get("engagementId") ?? "");
     }
     if (action === "document_url") {
-      if (!(await takeDownloadToken(ctx.serviceClient, ctx.callerId))) {
+      if (!(await takeDownloadToken(ctx.serviceClient, ctx.callerId, downloadCeilingReached(ctx.serviceClient, ctx.callerId, DOWNLOADS_AN_HOUR)))) {
         return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
       }
       return sharedDocumentUrl(ctx, engagementDocumentConfig(ctx), request, url.searchParams.get("documentId") ?? "");
@@ -617,12 +589,7 @@ Deno.serve((request) =>
   }
 
   // Mutations
-  let payload: Record<string, unknown> = {};
-  try {
-    payload = await request.json();
-  } catch {
-    payload = {};
-  }
+  const payload = await readPayload(request);
 
   const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";
   // One rate-limit token per mutating request; a bulk upload takes its from a bucket of its own.

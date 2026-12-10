@@ -1,14 +1,13 @@
-import { internalError, jsonResponse } from "../_shared/http.ts";
+import { internalError, jsonResponse, readPayload } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
 import { RATE_LIMIT_RESPONSE, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { appToday } from "../_shared/app-date.ts";
-import { expiryForSave, isEmail, isIsoDateString, isPersonName, isUuid, MAX_NAME, overMaxLength } from "../_shared/validation.ts";
-import { LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
+import { expiryForSave, isEmail, isIsoDateString, isMissingReference, isPersonName, isUuid, likeExact, MAX_NAME, overMaxLength } from "../_shared/validation.ts";
+import { callerLevel, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
-import { changesOthersDelegate, normalizePersonDetails, normalizeSigning, touchesSigning } from "../_shared/person-rules.ts";
-import { isLiveEntityOf } from "../_shared/legal-entities.ts";
+import { accountDetails, changesOthersDelegate, inviteRefusal, normalizePersonDetails, normalizeSigning, touchesSigning } from "../_shared/person-rules.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
 import { logAdminEvent } from "../_shared/admin-events.ts";
 
@@ -64,6 +63,14 @@ async function rolesKeepAdministrator(serviceClient: ServiceClient, roleIds: str
 const LAST_ADMIN_ERROR =
   "This is the last administrator. Give somebody else Access Roles write first, or there will be nobody left who can restore access.";
 
+const LAST_ADMIN_EXPIRY_ERROR =
+  "This is the last administrator without an end date, so their access can't be given one. Give somebody else Access Roles write first, or there will be nobody left who can restore access.";
+
+const KEPT_RECORDS_ERROR = "This person has created records that must be kept. Disable them instead.";
+
+const NO_PERSON = "Person not found.";
+const NO_SUCH_ROLE = "One of those access roles no longer exists.";
+
 function namesFrom(payload: Record<string, unknown>): { firstName: string; lastName: string } | string {
   const firstName = typeof payload.firstName === "string" ? payload.firstName.trim() : "";
   const lastName = typeof payload.lastName === "string" ? payload.lastName.trim() : "";
@@ -99,7 +106,7 @@ Deno.serve((request) =>
       const { data: people, error } = await selectAllRows(() => {
         let query = serviceClient
           .from("profiles")
-          .select("id, first_name, last_name, email, status, expires_at, created_at, created_by, phone, country_code, employing_entity_id, can_sign, signing_limit, delegate_id, legal_entities(registered_name)");
+          .select("id, first_name, last_name, email, status, expires_at, created_at, created_by, phone, country_code, can_sign, signing_limit, delegate_id");
         if (perm.level === LEVEL_OWN) query = query.eq("id", callerId);
         return query.order("last_name").order("first_name").order("id");
       });
@@ -110,8 +117,10 @@ Deno.serve((request) =>
       const creatorIds = (people ?? [])
         .flatMap((p) => [p.created_by, p.delegate_id])
         .filter((id): id is string => typeof id === "string");
+      // Roles, expiry and last sign-in go only to a reader of Users & Access Roles.
+      const accountLevel = await callerLevel(serviceClient, callerId, ACCOUNT_ENTITY, "read");
       const [roleResult, displayNameById] = await Promise.all([
-        ids.length > 0
+        ids.length > 0 && accountLevel > 0
           ? selectForIds(ids, (chunk) => serviceClient.from("user_access_roles").select("user_id, role_id").in("user_id", chunk))
           : Promise.resolve({ data: [], error: null }),
         buildDisplayNameMap(serviceClient, creatorIds),
@@ -146,19 +155,19 @@ Deno.serve((request) =>
           lastName: typeof p.last_name === "string" ? p.last_name : "",
           email: typeof p.email === "string" ? p.email : "",
           status: p.status === "disabled" ? "disabled" : "active",
-          expiresAt: typeof p.expires_at === "string" ? p.expires_at : null,
-          roleIds: roleIdsByUser.get(String(p.id)) ?? [],
+          ...accountDetails(accountLevel, {
+            roleIds: roleIdsByUser.get(String(p.id)) ?? [],
+            expiresAt: typeof p.expires_at === "string" ? p.expires_at : null,
+            lastSignInAtUtc: lastSignInById.get(String(p.id)) ?? null,
+          }),
           createdAtUtc: typeof p.created_at === "string" ? p.created_at : "",
           createdByDisplayName: typeof p.created_by === "string"
             ? (displayNameById.get(p.created_by) ?? "Unknown")
             : "Unknown",
-          lastSignInAtUtc: lastSignInById.get(String(p.id)) ?? null,
           invitePending: invitePending.has(String(p.id)),
           // What documents and approvals need.
           phone: typeof p.phone === "string" ? p.phone : "",
           countryCode: typeof p.country_code === "string" ? p.country_code : "",
-          employingEntityId: typeof p.employing_entity_id === "string" ? p.employing_entity_id : null,
-          employingEntityName: String((p.legal_entities as { registered_name?: unknown } | null)?.registered_name ?? ""),
           canSign: p.can_sign === true,
           signingLimit: p.signing_limit === null || p.signing_limit === undefined ? null : Number(p.signing_limit),
           delegateId: typeof p.delegate_id === "string" ? p.delegate_id : null,
@@ -167,12 +176,7 @@ Deno.serve((request) =>
       }, request);
     }
 
-    let payload: Record<string, unknown> = {};
-    try {
-      payload = await request.json();
-    } catch {
-      payload = {};
-    }
+    const payload = await readPayload(request);
     const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";
 
     // One table binds each mutation to its permission. `account` marks the
@@ -198,7 +202,8 @@ Deno.serve((request) =>
       }
     }
 
-    const personId = typeof payload.personId === "string" ? payload.personId.trim() : "";
+    // Lower case, as the caller's own id is, so "is this me?" can't be dodged with capitals.
+    const personId = typeof payload.personId === "string" ? payload.personId.trim().toLowerCase() : "";
     if (action !== "create") {
       if (!isUuid(personId)) return jsonResponse({ error: "Invalid personId." }, request, 400);
       // Own: you may change yourself and nobody else.
@@ -207,11 +212,17 @@ Deno.serve((request) =>
       }
     }
 
+    /** The 404 for a person who isn't there, or null: the login API answers an unknown id with an error of its own. */
+    async function noSuchPerson(): Promise<Response | null> {
+      const { data, error } = await serviceClient.from("profiles").select("id").eq("id", personId).maybeSingle();
+      if (error) return internalError(request, error, "read person");
+      return data ? null : jsonResponse({ error: NO_PERSON }, request, 404);
+    }
+
     /**
      * The working details and signing authority a payload carries, checked:
      * signing needs Users & Access Roles write, as does naming somebody
-     * else's delegate; the employing entity must be one of ours, and a
-     * delegate another active person. Returns the columns to write, or the
+     * else's delegate, and a delegate must be another active person. Returns the columns to write, or the
      * refusal.
      */
     async function detailsUpdate(forPersonId: string | null): Promise<Record<string, unknown> | Response> {
@@ -229,17 +240,10 @@ Deno.serve((request) =>
           return jsonResponse({ error: "Changing signing authority needs Access Roles write." }, request, 403);
         }
       }
-      const entity = details.value.employing_entity_id;
       const { data: current, error: currentError } = forPersonId
-        ? await serviceClient.from("profiles").select("employing_entity_id, delegate_id").eq("id", forPersonId).maybeSingle()
+        ? await serviceClient.from("profiles").select("delegate_id").eq("id", forPersonId).maybeSingle()
         : { data: null, error: null };
       if (currentError) return internalError(request, currentError, "read person");
-      if (entity) {
-        // One already set passes even if since switched off.
-        if (current?.employing_entity_id !== entity && !(await isLiveEntityOf(serviceClient, entity, null))) {
-          return jsonResponse({ error: "The employing entity must be one of our live entities." }, request, 400);
-        }
-      }
       const delegate = details.value.delegate_id;
       if ("delegate_id" in details.value && changesOthersDelegate({
         callerId,
@@ -276,7 +280,7 @@ Deno.serve((request) =>
       const extra = await detailsUpdate(null);
       if (extra instanceof Response) return extra;
 
-      const { data: taken } = await serviceClient.from("profiles").select("id").ilike("email", email).maybeSingle();
+      const { data: taken } = await serviceClient.from("profiles").select("id").ilike("email", likeExact(email)).maybeSingle();
       if (taken) return jsonResponse({ error: "A person with that email already exists." }, request, 409);
 
       const { data: invited, error: inviteError } = await serviceClient.auth.admin.inviteUserByEmail(email, {
@@ -286,24 +290,25 @@ Deno.serve((request) =>
         if (/already.*(registered|exists)/i.test(String(inviteError.message))) {
           return jsonResponse({ error: "A login with that email already exists." }, request, 409);
         }
+        const refused = inviteRefusal(inviteError);
+        if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
         return internalError(request, inviteError);
       }
       const userId = typeof invited?.user?.id === "string" ? invited.user.id : "";
       if (!userId) return internalError(request, new Error("Invite returned no user id."));
 
-      // One transaction, so a login is never left with no roles.
-      const { error: rolesError } = await serviceClient.rpc("replace_user_roles", {
-        p_user_id: userId,
+      // Roles and details in one transaction, so a login is never left with no roles.
+      const { data: saved, error: saveError } = await serviceClient.rpc("save_person", {
+        p_user: userId,
+        p_profile: { ...extra, ...(expiresAt === undefined ? {} : { expires_at: expiresAt }) },
         p_role_ids: roleIds,
         p_actor: callerId,
       });
-      const profileUpdate = { ...extra, ...(expiresAt === undefined ? {} : { expires_at: expiresAt }) };
-      const { error: profileError } = rolesError || Object.keys(profileUpdate).length === 0
-        ? { error: null }
-        : await serviceClient.from("profiles").update(profileUpdate).eq("id", userId);
-      if (rolesError || profileError) {
+      // Not saved also when the new login has no profile to save to: it is taken back either way.
+      if (saveError || saved !== true) {
         await serviceClient.auth.admin.deleteUser(userId);
-        return internalError(request, rolesError ?? profileError);
+        if (isMissingReference(saveError)) return jsonResponse({ error: NO_SUCH_ROLE }, request, 400);
+        return internalError(request, saveError ?? new Error("The invited login has no profile."));
       }
       await logAdminEvent(serviceClient, {
         actor: callerId,
@@ -326,7 +331,6 @@ Deno.serve((request) =>
         first_name: names.firstName,
         last_name: names.lastName,
         ...extra,
-        updated_by: callerId,
       };
 
       const wantsRoles = payload.roleIds !== undefined;
@@ -345,14 +349,28 @@ Deno.serve((request) =>
         .eq("id", personId)
         .maybeSingle();
       if (currentError) return internalError(request, currentError);
-      if (!current) return jsonResponse({ error: "Person not found." }, request, 404);
+      if (!current) return jsonResponse({ error: NO_PERSON }, request, 404);
 
       if (expiresAt !== undefined) {
         // A lapsed date sent back unchanged is dropped, or re-enabling would be
         // undone by the next hourly run.
         update.expires_at = expiryForSave(current.status === "disabled", expiresAt, appToday(new Date(), (await loadOrgLocale(serviceClient)).timeZone));
+        // An administrator with an end date isn't counted as one who remains, so the last one can't be given one:
+        // when it passed, nobody would be left who can restore access.
+        if (typeof update.expires_at === "string" && (await wouldStrandTheSystem(serviceClient, personId))) {
+          let roleIds = wantsRoles ? (cleanRoleIds(payload.roleIds) ?? []) : null;
+          if (!roleIds) {
+            const { data: held, error: heldError } = await serviceClient.from("user_access_roles").select("role_id").eq("user_id", personId);
+            if (heldError) return internalError(request, heldError);
+            roleIds = ((held ?? []) as Array<{ role_id: string }>).map((r) => r.role_id);
+          }
+          if (roleIds.length > 0 && (await rolesKeepAdministrator(serviceClient, roleIds))) {
+            return jsonResponse({ error: LAST_ADMIN_EXPIRY_ERROR }, request, 400);
+          }
+        }
       }
 
+      let roles: { from: string[]; to: string[] } | null = null;
       if (wantsRoles) {
         const roleIds = cleanRoleIds(payload.roleIds);
         if (!roleIds) return jsonResponse({ error: "Select at least one access role." }, request, 400);
@@ -362,41 +380,48 @@ Deno.serve((request) =>
         }
         // The roles held until now, for the history.
         const { data: held } = await serviceClient.from("user_access_roles").select("role_id").eq("user_id", personId);
-        const { error: rolesError } = await serviceClient.rpc("replace_user_roles", {
-          p_user_id: personId,
-          p_role_ids: roleIds,
-          p_actor: callerId,
-        });
-        if (rolesError) return internalError(request, rolesError);
-        const from = ((held ?? []) as Array<{ role_id: string }>).map((r) => r.role_id).sort();
-        const to = [...roleIds].sort();
-        // The form sends the roles on every save; only a change is history.
-        if (from.join() !== to.join()) {
-          await logAdminEvent(serviceClient, {
-            actor: callerId,
-            action: "person_roles_changed",
-            targetKind: "person",
-            targetId: personId,
-            detail: { from, to },
-          });
-        }
+        roles = { from: ((held ?? []) as Array<{ role_id: string }>).map((r) => r.role_id).sort(), to: [...roleIds].sort() };
       }
 
-      const { error } = await serviceClient.from("profiles").update(update).eq("id", personId);
-      if (error) return internalError(request, error);
+      // Roles and details in one transaction: both are saved, or neither.
+      const { data: saved, error } = await serviceClient.rpc("save_person", {
+        p_user: personId,
+        p_profile: update,
+        p_role_ids: roles ? roles.to : null,
+        p_actor: callerId,
+      });
+      if (error) {
+        if (isMissingReference(error)) return jsonResponse({ error: NO_SUCH_ROLE }, request, 400);
+        return internalError(request, error);
+      }
+      if (saved !== true) return jsonResponse({ error: NO_PERSON }, request, 404);
+      // The form sends the roles on every save; only a change is history.
+      if (roles && roles.from.join() !== roles.to.join()) {
+        await logAdminEvent(serviceClient, {
+          actor: callerId,
+          action: "person_roles_changed",
+          targetKind: "person",
+          targetId: personId,
+          detail: roles,
+        });
+      }
       return jsonResponse({ message: "Person updated." }, request);
     }
 
     // Disabling bans the login (GoTrue's ~100-year ban) and zeroes every
     // permission; enabling lifts the ban and clears a lapsed expiry.
     async function handleSetDisabled(): Promise<Response> {
-      const isDisabled = payload.isDisabled === true;
+      // Anything but true once meant "enable", so a slip in the request switched someone back on.
+      if (typeof payload.isDisabled !== "boolean") return jsonResponse({ error: "isDisabled must be true or false." }, request, 400);
+      const isDisabled = payload.isDisabled;
       if (isDisabled && personId === callerId) {
         return jsonResponse({ error: "You can't disable your own account." }, request, 400);
       }
       if (isDisabled && (await wouldStrandTheSystem(serviceClient, personId))) {
         return jsonResponse({ error: LAST_ADMIN_ERROR }, request, 400);
       }
+      const missing = await noSuchPerson();
+      if (missing) return missing;
       const { error: banError } = await serviceClient.auth.admin.updateUserById(personId, {
         ban_duration: isDisabled ? "876600h" : "none",
       });
@@ -421,10 +446,12 @@ Deno.serve((request) =>
     // fresh invite to a login that hasn't confirmed its email yet; one that has
     // is past this point and refused.
     async function handleResendInvite(): Promise<Response> {
+      const missing = await noSuchPerson();
+      if (missing) return missing;
       const { data: userData, error: getErr } = await serviceClient.auth.admin.getUserById(personId);
       if (getErr) return internalError(request, getErr);
       const user = userData?.user as { email?: string; email_confirmed_at?: string | null; last_sign_in_at?: string | null } | undefined;
-      if (!user?.email) return jsonResponse({ error: "Person not found." }, request, 404);
+      if (!user?.email) return jsonResponse({ error: NO_PERSON }, request, 404);
       if (user.last_sign_in_at || user.email_confirmed_at) {
         return jsonResponse({ error: "This person has already accepted their invitation." }, request, 400);
       }
@@ -432,19 +459,19 @@ Deno.serve((request) =>
       if (profile?.status !== "active") return jsonResponse({ error: "Enable this person before inviting them again." }, request, 400);
       const { error: inviteError } = await serviceClient.auth.admin.inviteUserByEmail(user.email);
       if (inviteError) {
-        // GoTrue spaces out emails to one address.
-        if ((inviteError as { status?: number }).status === 429 || /seconds|rate/i.test(String(inviteError.message))) {
-          return jsonResponse({ error: "An invitation was sent a moment ago. Wait a minute and try again." }, request, 429);
-        }
+        const refused = inviteRefusal(inviteError);
+        if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
         return internalError(request, inviteError);
       }
       await logAdminEvent(serviceClient, { actor: callerId, action: "invite_resent", targetKind: "person", targetId: personId });
       return jsonResponse({ message: "Invitation sent again." }, request);
     }
 
-    // A lost authenticator: remove every factor, so the MFA gate walks the person
-    // through enrolment again on their next sign-in.
+    // A lost authenticator: remove every factor and end every session, so the
+    // person signs in again and the MFA gate walks them through enrolment.
     async function handleResetMfa(): Promise<Response> {
+      const missing = await noSuchPerson();
+      if (missing) return missing;
       const { data: userData, error: getErr } = await serviceClient.auth.admin.getUserById(personId);
       if (getErr) return internalError(request, getErr);
       const factors = (userData?.user?.factors ?? []) as Array<{ id: string }>;
@@ -456,26 +483,35 @@ Deno.serve((request) =>
       // block re-enrolment with a friendly-name clash.
       const { error: purgeErr } = await serviceClient.rpc("purge_unverified_mfa_factors", { target_user: personId });
       if (purgeErr) return internalError(request, purgeErr);
+      // A session opened with the old authenticator would go on working, so they are all ended.
+      const { error: sessionErr } = await serviceClient.rpc("end_sessions", { p_user: personId });
+      if (sessionErr) return internalError(request, sessionErr, "end sessions");
       await logAdminEvent(serviceClient, { actor: callerId, action: "person_mfa_reset", targetKind: "person", targetId: personId });
-      return jsonResponse({ message: "MFA reset. They will re-register an authenticator on next sign-in." }, request);
+      return jsonResponse({ message: "MFA reset. They are signed out everywhere and will register an authenticator when they next sign in." }, request);
     }
 
     // Deleting the login cascades the profile. created_by columns reference
     // auth.users ON DELETE RESTRICT, so someone who authored records can't be
-    // deleted; disable them instead.
+    // deleted, and nor can someone in a file's history; disable them instead.
     async function handleDelete(): Promise<Response> {
       if (personId === callerId) {
         return jsonResponse({ error: "You can't delete your own account." }, request, 400);
       }
+      const missing = await noSuchPerson();
+      if (missing) return missing;
       if (await wouldStrandTheSystem(serviceClient, personId)) {
         return jsonResponse({ error: LAST_ADMIN_ERROR }, request, 400);
       }
+      // Their files' history, uploads and decisions would lose who did them, so they are kept.
+      const { data: worked, error: workedError } = await serviceClient.rpc("person_has_file_work", { p_user: personId });
+      if (workedError) return internalError(request, workedError, "check file history");
+      if (worked === true) return jsonResponse({ error: KEPT_RECORDS_ERROR }, request, 409);
       // Read before it goes: the history keeps the name, since the profile won't.
       const { data: leaving } = await serviceClient.from("profiles").select("full_name").eq("id", personId).maybeSingle();
       const { error } = await serviceClient.auth.admin.deleteUser(personId);
       if (error) {
         if (/foreign key|violates|database error|unexpected failure/i.test(String(error.message))) {
-          return jsonResponse({ error: "This person has created records that must be kept. Disable them instead." }, request, 409);
+          return jsonResponse({ error: KEPT_RECORDS_ERROR }, request, 409);
         }
         return internalError(request, error);
       }

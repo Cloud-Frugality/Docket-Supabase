@@ -1,5 +1,5 @@
 import type { ServiceClient } from "./service-client.ts";
-import { selectForIds } from "./paging.ts";
+import { selectAllRows, selectForIds } from "./paging.ts";
 import { approverPool, groupPool, ruleFor, type ApprovalRule } from "./file-approval.ts";
 
 // Where each waiting file's approval goes, read for many files at once: the
@@ -79,11 +79,32 @@ export async function loadRouting(serviceClient: ServiceClient, rows: readonly R
   const liveMembers = members.data.filter(live);
   const ofTeam = (data: Row[], key: string, teamId: unknown) => data.filter((r) => r.team_id === teamId).map((r) => String(r[key]));
 
-  for (const row of rows) {
+  // Who each file could go to, before asking who of them can open it.
+  const asked = rows.map((row) => {
+    const group = groups.data.find((g) => g.id === groupOf.get(String(row.id))) ?? null;
+    return {
+      row,
+      group,
+      members: group ? liveMembers.filter((m) => m.group_id === group.id).map((m) => String(m.profile_id)) : [],
+      approvers: group ? [] : ofTeam(liveApprovers, "profile_id", row.team_id),
+      admins: group ? [] : ofTeam(admins.data, "user_id", row.team_id),
+    };
+  });
+  // Nobody approves a file they can't see (one in a locked folder they are not added to, or another team's),
+  // so they are not asked: otherwise it would wait on them for good. A disabled person sees nothing.
+  const people = [...new Set(asked.flatMap((a) => [...a.members, ...a.approvers, ...a.admins]))];
+  const sight = people.length === 0
+    ? { data: [] as Row[], error: null }
+    : await selectAllRows(() =>
+      serviceClient.rpc("approver_sight", { p_versions: rows.map((r) => String(r.id)), p_users: people }).order("version_id").order("user_id"));
+  if (sight.error) throw sight.error;
+  const seen = new Set(sight.data.map((s) => `${s.version_id}:${s.user_id}`));
+
+  for (const { row, group, members: groupMembers, approvers: teamApprovers, admins: teamAdmins } of asked) {
     const uploaderId = selfApproval || typeof row.uploaded_by !== "string" ? null : row.uploaded_by;
-    const group = groups.data.find((g) => g.id === groupOf.get(String(row.id)));
+    const sees = (id: string) => seen.has(`${row.id}:${id}`);
     if (group) {
-      const pool = groupPool(liveMembers.filter((m) => m.group_id === group.id).map((m) => String(m.profile_id)), uploaderId);
+      const pool = groupPool(groupMembers.filter(sees), uploaderId);
       out.set(String(row.id), {
         groupId: String(group.id),
         groupName: String(group.name),
@@ -97,7 +118,7 @@ export async function loadRouting(serviceClient: ServiceClient, rows: readonly R
         groupId: null,
         groupName: null,
         requiresAll: false,
-        pool: approverPool(ofTeam(liveApprovers, "profile_id", row.team_id), ofTeam(admins.data, "user_id", row.team_id), uploaderId),
+        pool: approverPool(teamApprovers.filter(sees), teamAdmins.filter(sees), uploaderId),
         approvedIds: [],
       });
     }

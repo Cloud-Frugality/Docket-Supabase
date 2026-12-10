@@ -18,6 +18,19 @@ export function readAal(token: string): string {
   }
 }
 
+/** The session a token belongs to (its session_id claim), or "" when it names none. */
+export function readSessionId(token: string): string {
+  try {
+    const payload = token.split(".")[1] ?? "";
+    const normalized = payload.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+    const claims = JSON.parse(atob(padded)) as { session_id?: unknown };
+    return typeof claims.session_id === "string" ? claims.session_id : "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Whether a profile's status lets its owner in. Anything but active is out: a
  * disabled person, and a token whose profile has gone.

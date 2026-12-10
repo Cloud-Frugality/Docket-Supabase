@@ -13,10 +13,9 @@ Each function is one domain. `GET` routes on a `?action=` query param (none = th
 | `client_administration` | Clients and their files |
 | `engagement_administration` | Engagements, their administrators and their files |
 | `document_administration` | The Documents page: every engagement and client file |
-| `bug_administration`, `feature_request_administration` | In-app defect log and feature requests |
+| `bug_administration` | In-app defect log and crash reports |
 | `bin_sweep` | The nightly clean-up. Called by the database only |
 | `job_worker` | Works off background jobs. Called by the database only |
-| `preference_administration` | View preferences that follow the user |
 
 ## Function secrets
 
@@ -28,7 +27,7 @@ Set in the Supabase dashboard (not the frontend `.env`):
 
 ## The nightly recycle bin job
 
-`bin_sweep` deletes for good what has been in the recycle bin longer than the organisation keeps it (500 at a time for about 40 seconds; a very full bin is finished over a few nights), then clears uploads that were never filed (stored objects older than a day that no file row names, up to 500 a night, oldest first), lapsed check-outs, and the history that is only kept so long: `opened` lines older than the organisation's `opened_events_keep_months`, sync log lines older than 90 days and rate-limit buckets left for a day. The database calls it every night (`cron.schedule('recycle-bin-sweep', ...)`, 01:15 UTC). It has no signed-in caller, so it is deployed with `--no-verify-jwt`, and it lets in only a call carrying `CRON_SECRET` in the `x-cron-secret` header.
+`bin_sweep` deletes for good what has been in the recycle bin longer than the organisation keeps it (500 at a time for about 40 seconds; a very full bin is finished over a few nights), then clears uploads that were never filed (stored objects older than a day that no file row names, up to 500 a night, oldest first), files of a bulk upload whose check was given up on, lapsed check-outs, and the history that is only kept so long: `opened` lines older than the organisation's `opened_events_keep_months`, sync log lines older than 90 days, rate-limit buckets and unfiled upload addresses left for a day, where deleted files sat (a week) and finished background jobs (30 days). The scheduler's own record of its runs (`cron.job_run_details`) is cleared after a week by a job of its own (`trim-cron-history`, 01:45 UTC). The database calls it every night (`cron.schedule('recycle-bin-sweep', ...)`, 01:15 UTC). It has no signed-in caller, so it is deployed with `--no-verify-jwt`, and it lets in only a call carrying `CRON_SECRET` in the `x-cron-secret` header.
 
 Set once per project, in the SQL editor, never in a migration:
 
@@ -49,7 +48,7 @@ To see what is waiting or went wrong: `select id, kind, state, progress_done, pr
 
 ## Uploading many files, and big ones
 
-- **Many files**: `document_upload_urls` then `register_documents` (on `client_administration` and `engagement_administration`), up to 100 files a request. The files are filed at once and checked afterwards by a job; until then they read `inspection: "pending"` and can't be opened.
+- **Many files**: `document_upload_urls` then `register_documents` (on `client_administration` and `engagement_administration`), up to 100 files a request. The files are filed at once and checked afterwards by a job; until then they read `inspection: "pending"` and can't be opened. If the job is given up on, the files it had not checked are refused ("This file could not be checked. Upload it again."), at once or by the nightly `bin_sweep`, so none stays pending.
 - **Files over 6 MB**: the app should send them with Supabase Storage's own resumable (TUS) endpoint, `https://<ref>.supabase.co/storage/v1/upload/resumable`, in 6 MB chunks, and smaller files with the plain signed upload as now. Nothing on the server changes for this: the buckets stay private with no storage policies, and the token `document_upload_url` already returns is what authorises the upload. Storage accepts that token on the resumable endpoint's signed route (`/storage/v1/upload/resumable/sign`, the token in an `x-signature` header, `bucketName` and `objectName` in the upload metadata). The token lasts two hours, so an upload paused for longer asks for a new URL and starts again. This has not been tried against this project: prove it with one real upload to the test project before the app relies on it. If it does not hold, the other way is an insert policy on `storage.objects` for signed-in people, which would let the app write to the buckets with its own token; that is a change to the rule that the app never touches storage directly, and the owner's to make.
 - The bucket's size limit (the organisation's `upload_max_mb`, 50 MB at most) holds whichever way a file is sent.
 

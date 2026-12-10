@@ -1,4 +1,4 @@
-import { internalError, jsonResponse } from "../_shared/http.ts";
+import { internalError, jsonResponse, readPayload } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
 import { RATE_LIMIT_RESPONSE, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { callerTeams } from "../_shared/permissions.ts";
@@ -84,12 +84,7 @@ Deno.serve((request) =>
     const allowed = await takeRateLimitToken(serviceClient, `bug:${callerId}`, 5, 1 / 6);
     if (!allowed) return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
 
-    let payload: Record<string, unknown> = {};
-    try {
-      payload = await request.json();
-    } catch {
-      payload = {};
-    }
+    const payload = await readPayload(request);
     const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";
     const run = Object.hasOwn(MUTATIONS, action) ? MUTATIONS[action] : undefined;
     if (!run) return jsonResponse({ error: `Unknown action: ${action}` }, request, 400);

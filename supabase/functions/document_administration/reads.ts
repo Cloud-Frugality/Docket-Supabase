@@ -1,0 +1,164 @@
+// The Documents page's other reads: what changed, a download link, a file's history, the disposal record and the caller's jobs.
+
+import type { ServiceClient } from "../_shared/service-client.ts";
+import { internalError, jsonResponse } from "../_shared/http.ts";
+import { MAX_CHANGE_LINES, parseSince, summariseChanges } from "../_shared/sync-changes.ts";
+import { callerLevel, LEVEL_ALL, type CallerTeams } from "../_shared/permissions.ts";
+import { isUuid } from "../_shared/validation.ts";
+import { isPastTheEnd } from "../_shared/paging.ts";
+import { buildDisplayNameMap } from "../_shared/display-names.ts";
+import { inspectionRefusal } from "../_shared/document-rules.ts";
+import { listJobs, readJob } from "../_shared/job-store.ts";
+import { disposalTeams } from "../_shared/document-disposal.ts";
+import { pathInReach } from "../_shared/document-access.ts";
+import { registerFor } from "../_shared/document-access-load.ts";
+import { logDocumentEvent } from "../_shared/document-events-log.ts";
+import { ENTITY, isRegister, readRegisterRow, REGISTER, type Row } from "../_shared/document-actions.ts";
+import { MAX_PAGE, MAX_OFFSET, type Reader } from "./reading.ts";
+import { standingOn } from "./approvals.ts";
+
+/**
+ * GET ?action=changes&since=: what changed in the caller's teams since a line
+ * of the sync log, for a folder sync. Without `since` it only says where the
+ * log stands now. The parents named are ids alone.
+ */
+export async function handleChanges(reader: Reader, request: Request, params: URLSearchParams, caller: CallerTeams) {
+  const { serviceClient } = reader;
+  const since = parseSince(params.get("since"));
+  // The lines of every change saved since the mark, and the mark to pass back (sync_changes): read by
+  // finished transaction, not by id, so a change saved late is never passed over.
+  const { data, error } = await serviceClient.rpc("sync_changes", {
+    p_since: since,
+    p_teams: caller.globalAdmin ? null : caller.teamIds,
+    p_limit: MAX_CHANGE_LINES + 1,
+  });
+  if (error) return internalError(request, error, "sync log");
+  const read = (data ?? {}) as { latest?: unknown; stale?: unknown; lines?: Row[] };
+  const latest = Number(read.latest ?? 0);
+  // No mark, or one from before marks changed: only where the log stands now.
+  if (since === null || read.stale === true) return jsonResponse({ latest, full: true, parents: [] }, request);
+  const lines = (read.lines ?? []).map((r) => ({ id: Number(r.id), kind: String(r.kind), action: String(r.action), parent_id: typeof r.parent_id === "string" ? r.parent_id : null }));
+  return jsonResponse({ ...summariseChanges(lines, since), latest }, request);
+}
+
+export async function handleUrl(reader: Reader, request: Request, params: URLSearchParams, readLevel: number) {
+  const { serviceClient, callerId } = reader;
+  const record = params.get("record") ?? "";
+  const documentId = params.get("documentId") ?? "";
+  if (!isRegister(record) || !isUuid(documentId)) return jsonResponse({ error: "Invalid document." }, request, 400);
+  const cfg = REGISTER[record];
+  const { row, error } = await readRegisterRow(serviceClient, callerId, record, documentId);
+  if (error) return internalError(request, error, "read document");
+  // At Own: your uploads, what you are added to or shared, and a file waiting
+  // on your decision (you can't approve what you can't read).
+  const visible = !!row &&
+    (readLevel >= LEVEL_ALL || row.file_uploaded_by === callerId || pathInReach(row.path, reader.reach) ||
+      (await standingOn(serviceClient, callerId, row))?.right.ok === true);
+  if (!row || !visible) return jsonResponse({ error: "Document not found." }, request, 404);
+  const unchecked = inspectionRefusal(row.inspection, row.inspection_note);
+  if (unchecked) return jsonResponse({ error: unchecked }, request, 409);
+
+  const { data: stored, error: storedError } = await serviceClient.from(cfg.table).select("storage_path").eq("id", documentId).maybeSingle();
+  if (storedError || !stored) return internalError(request, storedError, "read document path");
+  const { data: signed, error: signError } = await serviceClient
+    .storage
+    .from(cfg.bucket)
+    .createSignedUrl(String(stored.storage_path), 60, { download: String(row.file_name) });
+  if (signError || !signed?.signedUrl) return internalError(request, signError, "sign document");
+  await logDocumentEvent(serviceClient, row, "opened", callerId);
+  return jsonResponse({ url: signed.signedUrl, fileName: row.file_name }, request);
+}
+
+/** One file's history, every version of it, newest first. */
+export async function handleHistory(reader: Reader, request: Request, params: URLSearchParams) {
+  const { serviceClient } = reader;
+  const record = params.get("record") ?? "";
+  const familyId = params.get("familyId") ?? "";
+  if (!isRegister(record) || !isUuid(familyId)) return jsonResponse({ error: "Invalid document." }, request, 400);
+  // Only for a file the caller can see.
+  const { data: file, error: fileError } = await registerFor(serviceClient, reader.callerId, "id", undefined, reader.own)
+    .eq("record", record).eq("family_id", familyId).limit(1);
+  if (fileError) return internalError(request, fileError, "read document");
+  if (!file?.length) return jsonResponse({ error: "Document not found." }, request, 404);
+
+  const { data, error } = await serviceClient
+    .from("document_events")
+    .select("id, action, actor, detail, created_at")
+    .eq("record", record)
+    .eq("family_id", familyId)
+    .order("created_at", { ascending: false })
+    .limit(MAX_PAGE);
+  if (error) return internalError(request, error, "document history");
+  const rows = (data ?? []) as Row[];
+  const names = await buildDisplayNameMap(serviceClient, new Set(rows.map((r) => r.actor).filter((id): id is string => typeof id === "string")));
+  return jsonResponse({
+    events: rows.map((r) => ({
+      id: r.id,
+      action: r.action,
+      // Null is the nightly clean-up, which nobody did.
+      actorDisplayName: typeof r.actor === "string" ? (names.get(r.actor) ?? "Unknown") : null,
+      detail: r.detail ?? null,
+      atUtc: r.created_at,
+    })),
+  }, request);
+}
+
+/**
+ * The disposal record: the files destroyed at the end of their retention,
+ * newest first. A team's lines are for its own people; global admins read
+ * every line, the ones from before a team was kept included.
+ */
+export async function handleDisposals(serviceClient: ServiceClient, request: Request, params: URLSearchParams, callerId: string, caller: CallerTeams) {
+  if ((await callerLevel(serviceClient, callerId, ENTITY, "delete")) < LEVEL_ALL) {
+    return jsonResponse({ error: "Only someone who can manage documents can read the disposal record." }, request, 403);
+  }
+  const offset = Math.min(MAX_OFFSET, Math.max(0, Number.parseInt(params.get("offset") ?? "0", 10) || 0));
+  const limit = Math.min(MAX_PAGE, Math.max(1, Number.parseInt(params.get("limit") ?? "24", 10) || 24));
+  const teams = disposalTeams(caller);
+  if (teams !== null && teams.length === 0) return jsonResponse({ disposals: [], total: 0 }, request);
+  const search = (params.get("search") ?? "").replace(/[,()"'\\*%:]/g, " ").trim().slice(0, 100);
+  const matching = (options: Record<string, unknown>) => {
+    let q = serviceClient
+      .from("document_disposals")
+      .select("id, record, file_name, document_type, client_name, record_name, versions, retained_until, reason, disposed_by_name, disposed_at", options);
+    if (teams !== null) q = q.in("team_id", teams);
+    if (search) q = q.or(`file_name.ilike.*${search}*,client_name.ilike.*${search}*,record_name.ilike.*${search}*`);
+    return q;
+  };
+  const { data, error, count } = await matching({ count: "exact" }).order("disposed_at", { ascending: false }).order("id").range(offset, offset + limit - 1);
+  // A page that starts past the last line is an empty page, with the real total.
+  if (isPastTheEnd(error)) {
+    const { count: total, error: countError } = await matching({ count: "exact", head: true });
+    if (countError) return internalError(request, countError, "disposal record count");
+    return jsonResponse({ disposals: [], total: total ?? 0 }, request);
+  }
+  if (error) return internalError(request, error, "disposal record");
+  return jsonResponse({
+    disposals: ((data ?? []) as Row[]).map((d) => ({
+      id: d.id,
+      record: d.record,
+      fileName: d.file_name,
+      documentType: d.document_type,
+      clientName: d.client_name,
+      recordName: d.record_name,
+      versions: Number(d.versions ?? 1),
+      retainedUntil: d.retained_until,
+      reason: d.reason,
+      disposedByDisplayName: d.disposed_by_name,
+      disposedAtUtc: d.disposed_at,
+    })),
+    total: count ?? 0,
+  }, request);
+}
+
+/** GET ?action=jobs: the caller's background jobs of the last week. ?action=job&id= is one, with what came of it. */
+export async function handleJobs(reader: Reader, request: Request, params: URLSearchParams, caller: CallerTeams, one: boolean) {
+  try {
+    if (!one) return jsonResponse({ jobs: await listJobs(reader.serviceClient, reader.callerId) }, request);
+    const id = params.get("id") ?? "";
+    const job = isUuid(id) ? await readJob(reader.serviceClient, id, reader.callerId, caller.globalAdmin) : null;
+    return job ? jsonResponse({ job }, request) : jsonResponse({ error: "Job not found." }, request, 404);
+  } catch (error) {
+    return internalError(request, error, "read jobs");
+  }
+}

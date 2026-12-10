@@ -52,8 +52,6 @@ export const ACCESS_ENTITIES = [
   "Clients",
   "Engagements",
   "Users",
-  "Bug Reports",
-  "Feature Requests",
   "Users & Access Roles",
   // The Documents page and file rules. Read opens the page (Own: the files you
   // uploaded); Write changes a file's details from it; Delete removes other
@@ -65,45 +63,44 @@ export const ACCESS_READONLY_ENTITIES = [] as const;
 
 // Entities with no meaningful "my own": a submitted Own is promoted to All
 // rather than stored as a scope that would do nothing.
-export const ACCESS_NO_OWN_ENTITIES = ["Bug Reports", "Users & Access Roles"] as const;
+export const ACCESS_NO_OWN_ENTITIES = ["Users & Access Roles"] as const;
+
+// Entities whose Delete level no role but the built-in Administrator holds:
+// nothing reads it for roles, and deleting a client or engagement outright is
+// the Administrator's alone. A submitted Delete is stored as None.
+export const ACCESS_NO_DELETE_ENTITIES = ["Clients", "Engagements", "Users & Access Roles"] as const;
 
 // A person's role within one team. Not an access role: access roles say what
 // you may do, this says whether you run the team. Keep in step with TEAM_ROLES
 // in the Windows app.
 export const TEAM_ROLES = ["member", "team_admin"] as const;
 
-// A team's default currency. The database checks the same list; keep in
-// step with the Windows app.
-export const CURRENCIES = ["ZAR", "USD", "GBP", "EUR", "KES", "AED", "AUD"] as const;
-/** What a money value shows before the figure. */
-export const CURRENCY_SYMBOLS: Record<string, string> = {
-  ZAR: "R",
-  USD: "$",
-  GBP: "£",
-  EUR: "€",
-  KES: "KSh",
-  AED: "AED",
-  AUD: "A$",
-};
-
 // The organisation's time zone and date format. Keep in step with the Windows app.
+// Each country Docket offers has its own zone here, so picking a country can pick its zone.
 export const TIME_ZONES = [
-  "Africa/Johannesburg", "Africa/Nairobi", "Africa/Lagos", "Africa/Cairo",
-  "Europe/London", "Europe/Dublin", "Europe/Amsterdam", "Europe/Berlin", "Europe/Paris",
-  "Asia/Dubai", "Asia/Kolkata", "Asia/Singapore", "Asia/Tokyo",
-  "Australia/Perth", "Australia/Sydney", "Pacific/Auckland",
-  "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "America/Sao_Paulo",
-  "UTC",
+  "Africa/Accra", "Africa/Addis_Ababa", "Africa/Algiers", "Africa/Cairo", "Africa/Casablanca",
+  "Africa/Dakar", "Africa/Dar_es_Salaam", "Africa/Gaborone", "Africa/Harare", "Africa/Johannesburg",
+  "Africa/Kampala", "Africa/Lagos", "Africa/Lusaka", "Africa/Maputo", "Africa/Nairobi",
+  "Africa/Tunis", "Africa/Windhoek", "America/Argentina/Buenos_Aires", "America/Asuncion", "America/Bogota",
+  "America/Caracas", "America/Chicago", "America/Costa_Rica", "America/Denver", "America/Guayaquil",
+  "America/Jamaica", "America/Lima", "America/Los_Angeles", "America/Mexico_City", "America/Montevideo",
+  "America/New_York", "America/Panama", "America/Santiago", "America/Santo_Domingo", "America/Sao_Paulo",
+  "America/Toronto", "Asia/Amman", "Asia/Baghdad", "Asia/Bahrain", "Asia/Bangkok",
+  "Asia/Beirut", "Asia/Colombo", "Asia/Dhaka", "Asia/Dubai", "Asia/Ho_Chi_Minh",
+  "Asia/Hong_Kong", "Asia/Jakarta", "Asia/Jerusalem", "Asia/Karachi", "Asia/Kathmandu",
+  "Asia/Kolkata", "Asia/Kuala_Lumpur", "Asia/Kuwait", "Asia/Manila", "Asia/Muscat",
+  "Asia/Phnom_Penh", "Asia/Qatar", "Asia/Riyadh", "Asia/Seoul", "Asia/Shanghai",
+  "Asia/Singapore", "Asia/Taipei", "Asia/Tokyo", "Atlantic/Reykjavik", "Australia/Perth",
+  "Australia/Sydney", "Europe/Amsterdam", "Europe/Athens", "Europe/Belgrade", "Europe/Berlin",
+  "Europe/Bratislava", "Europe/Brussels", "Europe/Bucharest", "Europe/Budapest", "Europe/Copenhagen",
+  "Europe/Dublin", "Europe/Helsinki", "Europe/Istanbul", "Europe/Kyiv", "Europe/Lisbon",
+  "Europe/Ljubljana", "Europe/London", "Europe/Luxembourg", "Europe/Madrid", "Europe/Malta",
+  "Europe/Moscow", "Europe/Oslo", "Europe/Paris", "Europe/Prague", "Europe/Riga",
+  "Europe/Rome", "Europe/Sofia", "Europe/Stockholm", "Europe/Tallinn", "Europe/Vienna",
+  "Europe/Vilnius", "Europe/Warsaw", "Europe/Zagreb", "Europe/Zurich", "Indian/Mauritius",
+  "Pacific/Auckland", "Pacific/Fiji", "UTC",
 ] as const;
 export const DATE_FORMATS = ["dd MMM yyyy", "dd/MM/yyyy", "MM/dd/yyyy", "yyyy-MM-dd"] as const;
-
-// Landing pages a role can start on → the entity whose Read gates them
-// (you can't land where you can't look). Keep in step with LANDING_PAGES in
-// the Windows app.
-export const LANDING_ENTITY: Record<string, string> = {
-  "/documents": "Documents",
-  "/users": "Users",
-};
 
 /** Exact membership: the client fixes casing before sending, so the server
  *  holds to the real spelling rather than guessing. */

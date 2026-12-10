@@ -6,10 +6,11 @@ import type { ServiceClient } from "./service-client.ts";
 import { callerTeams, requirePermission } from "./permissions.ts";
 import { parseBatch } from "./document-list.ts";
 import { ENTITY, runBatchItem, type BatchResult, type MutationContext } from "./document-actions.ts";
-import { addBatchResults, afterFailure, MAX_JOB_BATCH_ITEMS } from "./jobs.ts";
+import { addBatchResults, afterFailure, lastAttempt, MAX_JOB_BATCH_ITEMS } from "./jobs.ts";
 import { clientToDelete, deleteSomeClientFiles, logClientDeleted } from "./client-delete.ts";
 import { inspectFile, parseChecksOff } from "./file-inspection.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
+import { UNCHECKED } from "./bin-sweep.ts";
 
 type Row = Record<string, unknown>;
 
@@ -129,6 +130,57 @@ async function inspectOne(serviceClient: ServiceClient, versionId: string, check
   return true;
 }
 
+/**
+ * Gives up on versions still waiting to be checked: the first of them (the one
+ * the last tries stopped at), or with `all` every one. Each is refused as a
+ * file that fails a check is, so none is left waiting for good.
+ */
+async function giveUpOn(serviceClient: ServiceClient, versionIds: readonly string[], all = false): Promise<void> {
+  const waiting: Row[] = [];
+  // Asked for a hundred at a time, so the request stays short.
+  for (let i = 0; i < versionIds.length; i += 100) {
+    const { data, error } = await serviceClient
+      .from("file_versions").select("id, file_id, file_name, storage_path, files!inner(engagement_id)")
+      .in("id", versionIds.slice(i, i + 100)).eq("inspection", "pending");
+    if (error) throw error;
+    waiting.push(...((data ?? []) as Row[]));
+    if (!all && waiting.length > 0) break;
+  }
+  const first = versionIds.map((id) => waiting.find((v) => v.id === id)).find((v) => v);
+  for (const version of all ? waiting : first ? [first] : []) {
+    const { error: saveError } = await serviceClient
+      .from("file_versions").update({ inspection: "refused", inspection_note: UNCHECKED }).eq("id", version.id).eq("inspection", "pending");
+    if (saveError) throw saveError;
+    const onEngagement = typeof (version.files as Row | null)?.engagement_id === "string";
+    // Unread, it is never opened: its stored object goes, as a refused one's does.
+    const { error: removeError } = await serviceClient.storage
+      .from(onEngagement ? "engagement-documents" : "client-documents").remove([String(version.storage_path)]);
+    if (removeError) console.error("unchecked upload: stored file left behind", removeError.message);
+    await logDocumentEvent(
+      serviceClient,
+      { record: onEngagement ? "engagement" : "client", id: version.id, family_id: version.file_id, file_name: version.file_name },
+      "refused",
+      null,
+      UNCHECKED,
+    );
+  }
+}
+
+/**
+ * A bulk upload's check that has been given up on leaves no file waiting:
+ * every one it had not reached is refused. What can't be settled now is
+ * settled by the nightly run (settleUnchecked).
+ */
+async function settleGivenUp(serviceClient: ServiceClient, job: Job): Promise<void> {
+  if (job.kind !== "inspect_uploads") return;
+  const ids = Array.isArray(job.payload.versionIds) ? job.payload.versionIds.map(String) : [];
+  try {
+    await giveUpOn(serviceClient, ids.slice(job.progress_done), true);
+  } catch (error) {
+    console.error("job", job.id, "its unchecked files could not be settled:", (error as { message?: string }).message ?? error);
+  }
+}
+
 /** The next few files of a bulk upload, checked. */
 async function inspectChunk(serviceClient: ServiceClient, job: Job): Promise<Chunk> {
   const ids = Array.isArray(job.payload.versionIds) ? job.payload.versionIds.map(String) : [];
@@ -137,6 +189,9 @@ async function inspectChunk(serviceClient: ServiceClient, job: Job): Promise<Chu
   const checksOff = parseChecksOff(org?.upload_checks_off) ?? [];
   let refused = Number(job.result.refused ?? 0);
   const chunk = ids.slice(job.progress_done, job.progress_done + INSPECT_CHUNK);
+  // Two tries have stopped at one file (it threw, or it killed the worker). A third
+  // would fail the job and leave every file after it unchecked, so that file is given up on.
+  if (lastAttempt(job.attempts)) await giveUpOn(serviceClient, chunk);
   for (const id of chunk) if (await inspectOne(serviceClient, id, checksOff)) refused++;
   const done = job.progress_done + chunk.length;
   return { done, result: { passed: done - refused, refused }, finished: done >= ids.length };
@@ -178,6 +233,7 @@ export async function workJob(serviceClient: ServiceClient, claimed: Job, deadli
       console.error("job", job.id, job.kind, error);
       const failure = afterFailure(job.attempts, error);
       await save({ ...failure, ...(failure.state === "failed" ? ended() : {}) });
+      if (failure.state === "failed") await settleGivenUp(serviceClient, job);
       return;
     }
     if (chunk.refused) {

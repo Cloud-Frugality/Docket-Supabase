@@ -15,6 +15,8 @@ export function safeFileName(name: string): string {
     .replace(/[^A-Za-z0-9._-]/g, "-")
     // No leading dots, so ".." and dotfiles both stop being interesting.
     .replace(/^\.+/, "")
+    // "Inc..pdf" would hold "..", which register refuses anywhere in a path.
+    .replace(/\.{2,}/g, ".")
     .replace(/-+/g, "-")
     .slice(0, 120);
   return cleaned || "document";

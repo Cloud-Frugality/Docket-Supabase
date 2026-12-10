@@ -19,6 +19,17 @@ export function appToday(now: Date = new Date(), timeZone: string = APP_TIME_ZON
   return `${get("year")}-${get("month")}-${get("day")}`;
 }
 
+/** Whether a name is a time zone, as a reader's PC sends its own (Africa/Johannesburg, UTC). */
+export function isTimeZone(name: string): boolean {
+  if (!/^[A-Za-z0-9_+\-/]{1,64}$/.test(name)) return false;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: name });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The day before appToday, as yyyy-mm-dd. */
 export function appYesterday(now: Date = new Date(), timeZone: string = APP_TIME_ZONE): string {
   const today = Date.parse(`${appToday(now, timeZone)}T00:00:00Z`);

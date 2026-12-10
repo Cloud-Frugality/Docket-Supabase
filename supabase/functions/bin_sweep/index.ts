@@ -1,12 +1,13 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.111.0";
 import { getEnvVars } from "../_shared/env.ts";
-import { sweepBin, sweepCheckouts, sweepOrphans, TRIM_BATCH, trimHistory } from "../_shared/bin-sweep.ts";
+import { settleUnchecked, sweepBin, sweepCheckouts, sweepOrphans, TRIM_BATCH, trimHistory } from "../_shared/bin-sweep.ts";
 import { cronAuthorized } from "../_shared/cron-auth.ts";
 import { WORK_BUDGET_MS } from "../_shared/jobs.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 
-// Unfiled uploads go a few batches a night, so one run never holds a request open.
-const MAX_ORPHAN_PASSES = 5;
+// Unfiled uploads go a batch at a time for this long a night, so one run never holds a request open
+// and a pile of them is still worked off in a few nights.
+const ORPHAN_BUDGET_MS = 40_000;
 // The same for the history trim: a backlog is worked off over a few nights.
 const MAX_TRIM_PASSES = 10;
 
@@ -42,13 +43,22 @@ Deno.serve(async (request) => {
   }
   console.log("recycle bin sweep deleted", deleted);
   let unfiled = 0;
-  for (let pass = 0; pass < MAX_ORPHAN_PASSES; pass++) {
+  const orphansUntil = Date.now() + ORPHAN_BUDGET_MS;
+  while (Date.now() < orphansUntil) {
     const count = await sweepOrphans(serviceClient, new Date());
     // Nothing went: none are left, or they could not be removed and trying again won't help.
     if (count === 0) break;
     unfiled += count;
   }
   console.log("unfiled upload sweep removed", unfiled);
+  // Files of a bulk upload whose check was given up on are settled, so none waits for good.
+  let unchecked = 0;
+  for (let pass = 0; pass < 10; pass++) {
+    const count = await settleUnchecked(serviceClient);
+    unchecked += count;
+    if (count < 200) break;
+  }
+  console.log("unchecked uploads settled", unchecked);
   const checkouts = await sweepCheckouts(serviceClient, new Date());
   console.log("lapsed check-outs cleared", checkouts);
   const trimmed = { opened: 0, syncLog: 0, rateLimits: 0 };
@@ -61,5 +71,5 @@ Deno.serve(async (request) => {
     if (went.opened < TRIM_BATCH && went.syncLog < TRIM_BATCH) break;
   }
   console.log("history trimmed", JSON.stringify(trimmed));
-  return json({ deleted, unfiled, checkouts, trimmed });
+  return json({ deleted, unfiled, unchecked, checkouts, trimmed });
 });

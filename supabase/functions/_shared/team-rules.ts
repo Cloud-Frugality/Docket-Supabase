@@ -5,14 +5,13 @@
 // team, on the membership row. Access roles decide what a person may do; teams
 // decide which team-owned records they see.
 
-import { CURRENCIES, TEAM_ROLES } from "./vocabularies.ts";
+import { TEAM_ROLES } from "./vocabularies.ts";
 import { isEmail, isUuid } from "./validation.ts";
 
 export type TeamRole = (typeof TEAM_ROLES)[number];
 
 export const MAX_TEAM_NAME = 200;
 export const MAX_TEAM_DESCRIPTION = 1000;
-export const MAX_BUSINESS_UNIT = 100;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -45,9 +44,11 @@ export function normalizeMembers(raw: unknown): { rows: MemberRow[] } | { error:
     if (typeof role !== "string" || !(TEAM_ROLES as readonly string[]).includes(role)) {
       return { error: `A team role must be one of: ${TEAM_ROLES.join(", ")}.` };
     }
-    if (seen.has(personId)) return { error: "A person is listed twice." };
-    seen.add(personId);
-    rows.push({ user_id: personId, role: role as TeamRole });
+    // Lower case, as ids come from the database, so one person in two spellings is still one.
+    const id = personId.toLowerCase();
+    if (seen.has(id)) return { error: "A person is listed twice." };
+    seen.add(id);
+    rows.push({ user_id: id, role: role as TeamRole });
   }
   return { rows };
 }
@@ -57,7 +58,7 @@ export function normalizeTeamIds(raw: unknown): { ids: string[] } | { error: str
   if (raw === undefined) return { ids: [] };
   if (!Array.isArray(raw)) return { error: "Teams must be a list." };
   if (raw.some((id) => typeof id !== "string" || !UUID_RE.test(id))) return { error: "Every team needs a valid id." };
-  const ids = [...new Set(raw as string[])];
+  const ids = [...new Set((raw as string[]).map((id) => id.toLowerCase()))];
   if (ids.length > 100) return { error: "That is too many teams at once." };
   return { ids };
 }
@@ -101,6 +102,14 @@ export function selfLockoutError(callerId: string, isGlobalAdmin: boolean, rows:
     : "You cannot remove yourself as a team admin. Ask another team admin or a global admin to do it.";
 }
 
+/**
+ * Who a members save adds to the team. Only they must be active: someone
+ * disabled since they joined stays as they are, so the rest can still be saved.
+ */
+export function joiningIds(rows: MemberRow[], currentIds: readonly string[]): string[] {
+  return rows.map((r) => r.user_id).filter((id) => !currentIds.includes(id));
+}
+
 /** A name and description, trimmed, or why they're refused. `noun` names the
  *  thing in the message: teams and the other named lists (engagement types,
  *  templates, categories) share the same caps. */
@@ -120,49 +129,16 @@ export function cleanTeamDetails(
   return { name: n, description: d };
 }
 
-// A team's profile and settings
-
-export interface TeamProfile {
-  /** One of the organisation's business units; null for none. */
-  business_unit_id: string | null;
-  /** '' means the organisation's currency (ZAR). */
-  default_currency: string;
-}
-
-/**
- * The global admin's half of a team (business unit, currency), checked; the
- * caller checks the unit exists. Only the keys in the payload come back, so a
- * partial update leaves the rest alone.
- */
-export function normalizeTeamProfile(payload: Record<string, unknown>): { value: Partial<TeamProfile> } | { error: string } {
-  const text = (key: string) => (typeof payload[key] === "string" ? (payload[key] as string).trim() : "");
-  const value: Partial<TeamProfile> = {};
-  if ("businessUnitId" in payload) {
-    const unit = text("businessUnitId");
-    if (unit && !isUuid(unit)) return { error: "Invalid business unit." };
-    value.business_unit_id = unit || null;
-  }
-  if ("defaultCurrency" in payload) {
-    const currency = text("defaultCurrency").toUpperCase();
-    if (currency && !(CURRENCIES as readonly string[]).includes(currency)) {
-      return { error: `Currency must be one of: ${CURRENCIES.join(", ")}.` };
-    }
-    value.default_currency = currency;
-  }
-  return { value };
-}
+// A team's settings
 
 export interface TeamSettings {
-  defaultEntityId: string | null;
   email: string;
   approverIds: string[];
 }
 
-/** The team admin's half of a team (default entity, email, approvers),
- *  checked for shape; the caller checks the ids exist. */
+/** The team admin's half of a team (email, approvers), checked for shape;
+ *  the caller checks the ids exist. */
 export function normalizeTeamSettings(payload: Record<string, unknown>): { value: TeamSettings } | { error: string } {
-  const entity = typeof payload.defaultEntityId === "string" && payload.defaultEntityId ? payload.defaultEntityId : null;
-  if (entity && !isUuid(entity)) return { error: "Invalid default entity." };
   const email = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
   if (email && !isEmail(email)) return { error: "The team email is not an email address." };
   if (email.length > 200) return { error: "The team email is too long." };
@@ -175,5 +151,16 @@ export function normalizeTeamSettings(payload: Record<string, unknown>): { value
   const approverIds = ids("approverIds");
   if (!approverIds) return { error: "Approvers must be a list of people." };
   if (approverIds.length > 50) return { error: "A team can have at most 50 default approvers." };
-  return { value: { defaultEntityId: entity, email, approverIds } };
+  return { value: { email, approverIds } };
+}
+
+/**
+ * The approvers a settings save newly adds, so only they must be active: one
+ * disabled since they were saved stays as they are, and the email can still
+ * be changed.
+ */
+export function newTeamChoices(sent: TeamSettings, saved: { approverIds: readonly string[] }): { approverIds: string[] } {
+  return {
+    approverIds: sent.approverIds.filter((id) => !saved.approverIds.some((s) => s.toLowerCase() === id.toLowerCase())),
+  };
 }

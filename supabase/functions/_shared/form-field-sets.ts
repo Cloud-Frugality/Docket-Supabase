@@ -13,7 +13,7 @@ export async function loadFormFields(
   kind: FormKind,
   teamId: string | null,
   categoryId: string | null = null,
-): Promise<{ organisation: CategoryField[]; team: CategoryField[] }> {
+): Promise<{ organisation: CategoryField[]; team: CategoryField[]; layout: string[] }> {
   if (kind === "category") {
     const [category, team] = await Promise.all([
       serviceClient.from("document_categories").select("fields").eq("id", categoryId).maybeSingle(),
@@ -22,15 +22,17 @@ export async function loadFormFields(
         : Promise.resolve({ data: null, error: null }),
     ]);
     if (category.error ?? team.error) throw category.error ?? team.error;
-    return { organisation: storedFields((category.data as Row | null)?.fields), team: storedFields((team.data as Row | null)?.fields) };
+    return { organisation: storedFields((category.data as Row | null)?.fields), team: storedFields((team.data as Row | null)?.fields), layout: [] };
   }
   const { data, error } = await serviceClient
-    .from("form_field_sets").select("team_id, fields").eq("kind", kind).is("category_id", null)
+    .from("form_field_sets").select("team_id, fields, layout").eq("kind", kind).is("category_id", null)
     .or(teamId ? `team_id.is.null,team_id.eq.${teamId}` : "team_id.is.null");
   if (error) throw error;
   const rows = (data ?? []) as Row[];
+  const own = rows.find((r) => r.team_id === null);
   return {
-    organisation: storedFields(rows.find((r) => r.team_id === null)?.fields),
+    organisation: storedFields(own?.fields),
+    layout: Array.isArray(own?.layout) ? (own.layout as unknown[]).filter((t): t is string => typeof t === "string") : [],
     team: teamId ? storedFields(rows.find((r) => r.team_id === teamId)?.fields) : [],
   };
 }
@@ -45,9 +47,36 @@ export async function checkFormAnswers(
   teamId: string,
   sent: unknown,
   stored: unknown = {},
+  /** The record being changed, which may keep its own answer to a unique field. */
+  selfId: string | null = null,
 ): Promise<{ ok: true; values: Record<string, string> } | { ok: false; error: string }> {
   const sets = await loadFormFields(serviceClient, kind, teamId);
-  return parseFormAnswers(effectiveFields(sets.organisation, sets.team), sent, stored);
+  const fields = effectiveFields(sets.organisation, sets.team);
+  const parsed = parseFormAnswers(fields, sent, stored);
+  if (!parsed.ok) return parsed;
+  const taken = await takenAnswer(serviceClient, kind, fields, parsed.values, selfId);
+  return taken ? { ok: false, error: taken } : parsed;
+}
+
+/**
+ * Why these answers can't be kept, when one is to a unique field and another client, engagement, folder or file
+ * already has it; else null. `selfId` is the record itself (a file's is its file id). Throws on a database error.
+ */
+export async function takenAnswer(
+  serviceClient: ServiceClient,
+  where: "client" | "engagement" | "folder" | "file",
+  fields: readonly CategoryField[],
+  values: Readonly<Record<string, string>>,
+  selfId: string | null,
+): Promise<string | null> {
+  for (const field of fields) {
+    const value = values[field.key];
+    if (!field.unique || !value) continue;
+    const { data, error } = await serviceClient.rpc("custom_answer_taken", { p_where: where, p_key: field.key, p_value: value, p_self: selfId });
+    if (error) throw error;
+    if (data === true) return `"${field.label}" must be unique, and "${value}" is already used.`;
+  }
+  return null;
 }
 
 /** One team's additions to each category, by category id. Throws on a database error. */

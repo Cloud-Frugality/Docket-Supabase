@@ -37,9 +37,9 @@ const BATCH_WORDS: Record<string, string> = {
 export function jobTitle(kind: string, payload: Record<string, unknown>, total: number): string {
   const name = typeof payload.name === "string" ? payload.name : "";
   const count = (noun: string) => `${total.toLocaleString("en-GB")} ${noun}${total === 1 ? "" : "s"}`;
-  if (kind === "delete_client") return `Deleting ${name || "a client"}`;
+  if (kind === "delete_client") return name ? `Deleting "${name}"` : "Deleting a client";
   if (kind === "batch") return `${BATCH_WORDS[String(payload.do)] ?? "Changing"} ${count("file")}`;
-  if (kind === "inspect_uploads") return `Checking ${count("upload")}${name ? ` to ${name}` : ""}`;
+  if (kind === "inspect_uploads") return `Checking ${count("upload")}${name ? ` to "${name}"` : ""}`;
   return "Working";
 }
 
@@ -63,6 +63,19 @@ export function toJob(row: Record<string, unknown>) {
 /** Who may read or cancel a job: whoever made it, and global admins. */
 export function mayManageJob(createdBy: unknown, callerId: string, globalAdmin: boolean): boolean {
   return globalAdmin || (typeof createdBy === "string" && createdBy === callerId);
+}
+
+/**
+ * Why a job can't be stopped, or null when it can. The checks on a bulk upload
+ * run to the end: a file left unchecked could never be opened.
+ */
+export function cancelRefusal(kind: unknown): string | null {
+  return kind === "inspect_uploads" ? "The checks on an upload can't be stopped. Delete the files you don't want instead." : null;
+}
+
+/** Whether this try at a job is its last: one more failure would fail it. */
+export function lastAttempt(attempts: number): boolean {
+  return attempts >= MAX_ATTEMPTS - 1;
 }
 
 /**

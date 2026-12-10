@@ -3,6 +3,7 @@ import { getEnvVars } from "../_shared/env.ts";
 import { cronAuthorized } from "../_shared/cron-auth.ts";
 import { WORK_BUDGET_MS } from "../_shared/jobs.ts";
 import { workJob, type Job } from "../_shared/job-runs.ts";
+import { settleUnchecked } from "../_shared/bin-sweep.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 
 const json = (body: unknown, status = 200) =>
@@ -46,6 +47,9 @@ Deno.serve(async (request) => {
     worked.add(job.id);
     await workJob(serviceClient, job, deadline);
   }
+  // A bulk upload whose check was given up on (its worker died three times) leaves no file waiting for good.
+  const unchecked = await settleUnchecked(serviceClient);
+  if (unchecked > 0) console.log("unchecked uploads settled", unchecked);
   console.log("jobs worked on", worked.size);
   return json({ jobs: worked.size });
 });

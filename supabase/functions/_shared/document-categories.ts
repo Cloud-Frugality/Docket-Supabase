@@ -1,6 +1,6 @@
 // The types a file on one record may be. Client and engagement files pick
 // from the document categories global admins keep; an engagement's are held
-// to the categories offered for its type and its team's business unit. A
+// to the categories offered for its type. A
 // feature request's attachments keep their own short list.
 import type { ServiceClient } from "./service-client.ts";
 import { isOffered } from "./list-links.ts";
@@ -28,10 +28,10 @@ export async function allowedDocumentTypes(
   const [categories, engagement, client] = await Promise.all([
     serviceClient
       .from("document_categories")
-      .select("id, name, is_active, is_binding, fields, document_category_engagement_types(engagement_type_id), document_category_business_units(business_unit_id)")
+      .select("id, name, is_active, is_binding, fields, document_category_engagement_types(engagement_type_id)")
       .order("sort_order").order("id"),
     record === "engagement" && entityId
-      ? serviceClient.from("engagements").select("engagement_type_id, team_id, teams(business_unit_id)").eq("id", entityId).maybeSingle()
+      ? serviceClient.from("engagements").select("engagement_type_id, team_id").eq("id", entityId).maybeSingle()
       : Promise.resolve({ data: null, error: null }),
     record === "client" && entityId
       ? serviceClient.from("clients").select("team_id").eq("id", entityId).maybeSingle()
@@ -46,12 +46,7 @@ export async function allowedDocumentTypes(
   const rows = (categories.data ?? []) as Row[];
   const of = engagement.data as Row | null;
   const typeId = typeof of?.engagement_type_id === "string" ? of.engagement_type_id : null;
-  const unit = (of?.teams as Row | null)?.business_unit_id;
-  const unitId = typeof unit === "string" ? unit : null;
-  const offered = (c: Row) =>
-    !of ||
-    (isOffered(ids(c.document_category_engagement_types, "engagement_type_id"), typeId) &&
-      isOffered(ids(c.document_category_business_units, "business_unit_id"), unitId));
+  const offered = (c: Row) => !of || isOffered(ids(c.document_category_engagement_types, "engagement_type_id"), typeId);
 
   return {
     types: rows.filter((c) => c.name === keep || (c.is_active === true && offered(c))).map((c) => String(c.name)),

@@ -4,6 +4,7 @@ import { DOCUMENT_STATUSES } from "./document-rules.ts";
 import { APPROVAL_STATES } from "./file-approval.ts";
 import { isUuid } from "./validation.ts";
 import { isFieldKey, MAX_FIELD_VALUE } from "./document-fields.ts";
+import { type FindGroup, parseFind } from "./document-find.ts";
 
 const RECORDS = ["client", "engagement"];
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -17,11 +18,11 @@ export const MAX_CUSTOM_FILTERS = 12;
 export const MAX_CUSTOM_VALUES = 100;
 
 /**
- * Free text as it goes into a filter. PostgREST's or() syntax gives commas,
- * brackets and quotes meaning, so they're dropped.
+ * Free text as it goes into a filter, kept as typed: the SQL quotes it and
+ * reads % and _ literally (private.find_like), so O'Brien finds O'Brien.
  */
 export function searchText(raw: string | null): string {
-  return (raw ?? "").replace(/[,()"'\\*%:]/g, " ").trim().slice(0, 100);
+  return (raw ?? "").trim().slice(0, 100);
 }
 
 /** The list's filters, as sent and checked. An empty list or text means no filter. */
@@ -48,8 +49,15 @@ export interface ListFilters {
   effective: string;
   /** Days (yyyy-mm-dd) in the organisation's zone. */
   createdOn: string[];
+  /** A range of days, each end kept; "" leaves that end open. */
+  createdFrom: string;
+  createdTo: string;
+  /** Size bands: small (under 1 MB), medium (1 to 10 MB), large (over 10 MB). */
+  sizes: string[];
   /** Answers to category fields: a file matches when its answer to each key is one of that key's values. */
   custom: CustomFilter[];
+  /** Advanced Find's conditions, on top of everything above; null for none. */
+  find: FindGroup | null;
 }
 
 export interface CustomFilter {
@@ -86,15 +94,29 @@ export function parseCustomFilter(raw: string | null): CustomFilter[] | { error:
 const listOf = (params: URLSearchParams, name: string) =>
   (params.get(name) ?? "").split(",").map((v) => v.trim()).filter(Boolean);
 
-const isDay = (value: string) => ISO_DATE.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+// A real day: the date it parses to is written the same, so 2026-02-30 isn't taken for 2 March.
+const isDay = (value: string) => {
+  if (!ISO_DATE.test(value)) return false;
+  const day = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(day.getTime()) && day.toISOString().slice(0, 10) === value;
+};
+
+/** The bands the Size filter offers, smallest first. */
+export const SIZE_BANDS = ["small", "medium", "large"] as const;
 
 /** The filters a list request carries. Values that mean nothing are left out, as before; a bad day is refused. */
 export function parseListFilters(params: URLSearchParams): ListFilters | { error: string } {
   const createdOn = [...new Set(listOf(params, "createdOn"))].sort();
   if (!createdOn.every(isDay)) return { error: "createdOn must be days written yyyy-MM-dd." };
   if (createdOn.length > MAX_CREATED_DAYS) return { error: `Pick ${MAX_CREATED_DAYS} days or fewer.` };
+  const createdFrom = params.get("createdFrom") ?? "";
+  const createdTo = params.get("createdTo") ?? "";
+  if ((createdFrom && !isDay(createdFrom)) || (createdTo && !isDay(createdTo))) return { error: "createdFrom and createdTo must be days written yyyy-MM-dd." };
+  if (createdFrom && createdTo && createdFrom > createdTo) return { error: "The first day comes after the last. Pick them the other way round." };
   const custom = parseCustomFilter(params.get("custom"));
   if ("error" in custom) return custom;
+  const find = parseFind(params.get("find"));
+  if (find && "error" in find) return find;
   const folderId = params.get("folderId") ?? "";
   const inFolder = isUuid(folderId);
   return {
@@ -117,7 +139,11 @@ export function parseListFilters(params: URLSearchParams): ListFilters | { error
     nameContains: searchText(params.get("nameContains")),
     effective: params.get("effective") ?? "",
     createdOn,
+    createdFrom,
+    createdTo,
+    sizes: listOf(params, "sizes").filter((b) => (SIZE_BANDS as readonly string[]).includes(b)),
     custom,
+    find,
   };
 }
 
@@ -153,6 +179,7 @@ const VALUE_COLUMNS: Record<string, keyof ListFilters> = {
   category: "types",
   filedOn: "recordIds",
   createdOn: "createdOn",
+  size: "sizes",
   uploadedBy: "uploaderIds",
   status: "statuses",
 };

@@ -1,6 +1,7 @@
-import { internalError, jsonResponse } from "../_shared/http.ts";
+import { internalError, jsonResponse, readPayload } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
-import { BULK_ACTIONS, RATE_LIMIT_RESPONSE, takeBulkToken, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { BULK_ACTIONS, DOWNLOADS_AN_HOUR, RATE_LIMIT_RESPONSE, takeBulkToken, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { downloadCeilingReached } from "../_shared/admin-events.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { isCountryCode, isDisplayName, isUuid, MAX_NAME, overMaxLength } from "../_shared/validation.ts";
@@ -11,10 +12,11 @@ import {
   clientCreateError,
   clientDetailsError,
   duplicateNameError,
+  restoresClient,
 } from "../_shared/engagement-rules.ts";
-import { clientsFor, engagementsFor, placesFor, teamParam } from "../_shared/document-access-load.ts";
+import { clientsFor, placesFor, teamParam } from "../_shared/document-access-load.ts";
 import { clientDocumentConfig, clientRefusal, type RecordContext } from "../_shared/record-documents.ts";
-import { selectAllRows, selectForIds } from "../_shared/paging.ts";
+import { selectAllRows } from "../_shared/paging.ts";
 import { listEntities, saveEntity } from "../_shared/legal-entities.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
 import { applyFolderTemplate } from "../_shared/folder-template-apply.ts";
@@ -73,42 +75,13 @@ async function buildSnapshot(serviceClient: ServiceClient, callerId: string, cre
     return { ok: false as const, error: "Unable to load clients." };
   }
 
-  const userIds = new Set<string>();
-  for (const client of clients) {
-    if (typeof client.created_by === "string" && client.created_by) userIds.add(client.created_by);
-  }
-
-  // Both lookups only need the client rows, so they run together. Only 'active'
-  // engagements count; archived ones are history.
-  const clientIds = clients.map((c) => String(c.id));
-  const [displayNameById, engagementCountResult] = await Promise.all([
-    buildDisplayNameMap(serviceClient, userIds),
-    // Only the engagements the caller sees are counted.
-    selectForIds(clientIds, (chunk) =>
-      engagementsFor(serviceClient, callerId, "id, client_id, status").is("archived_at", null).in("client_id", chunk).order("id")
-    ),
-  ]);
-
-  if (engagementCountResult.error) {
-    return { ok: false as const, error: "Unable to load engagement counts." };
-  }
-
-  const engagementCounts = new Map<string, { active: number; total: number }>();
-  for (const row of engagementCountResult.data) {
-    if (typeof row.client_id !== "string") continue;
-    const counts = engagementCounts.get(row.client_id) ?? { active: 0, total: 0 };
-    counts.total += 1;
-    if (row.status === "active") counts.active += 1;
-    engagementCounts.set(row.client_id, counts);
-  }
-
+  // Engagement counts and creators' names were once sent too. The app reads neither, and they cost a read of
+  // every engagement of the team on each load, so they are no longer built.
   const str = (value: unknown) => (typeof value === "string" ? value : "");
   return {
     ok: true as const,
     clients: clients.map((client) => ({
       id: str(client.id),
-      activeEngagements: engagementCounts.get(str(client.id))?.active ?? 0,
-      totalEngagements: engagementCounts.get(str(client.id))?.total ?? 0,
       clientName: str(client.name),
       shortName: str(client.short_name),
       industry: str(client.industry),
@@ -123,9 +96,6 @@ async function buildSnapshot(serviceClient: ServiceClient, callerId: string, cre
       custom: client.custom && typeof client.custom === "object" ? client.custom : {},
       isArchived: client.archived_at !== null && client.archived_at !== undefined,
       createdAtUtc: str(client.created_at),
-      createdByDisplayName: typeof client.created_by === "string"
-        ? (displayNameById.get(client.created_by) ?? "Unknown")
-        : "Unknown",
     })),
   };
 }
@@ -303,7 +273,7 @@ async function handleArchivedClients(ctx: RecordContext, request: Request, teamI
       archivedAtUtc: c.archived_at,
       archivedByDisplayName: typeof c.archived_by === "string" ? (names.get(c.archived_by) ?? "Unknown") : null,
       // Bringing it back is set_archived, for whoever may change it.
-      canRestore: writeLevel > 0 && canEdit.has(String(c.id)) && (!ctx.ownOnly || c.created_by === callerId),
+      canRestore: restoresClient(canEdit.has(String(c.id)), writeLevel, c.created_by === callerId),
     })),
   }, request);
 }
@@ -333,7 +303,7 @@ async function handleUpdateClient(
   if (payload.custom !== undefined) {
     let answers;
     try {
-      answers = await checkFormAnswers(ctx.serviceClient, "client", String(existing.team_id), payload.custom, existing.custom);
+      answers = await checkFormAnswers(ctx.serviceClient, "client", String(existing.team_id), payload.custom, existing.custom, clientId);
     } catch (fieldsError) {
       return internalError(request, fieldsError, "read client fields");
     }
@@ -504,11 +474,7 @@ Deno.serve((request) =>
     // from a bucket of its own, so the request is read first to know which.
     let payload: Record<string, unknown> = {};
     if (request.method !== "GET") {
-      try {
-        payload = await request.json();
-      } catch {
-        payload = {};
-      }
+      payload = await readPayload(request);
       const allowed = BULK_ACTIONS.includes(String(payload.action).trim().toLowerCase())
         ? await takeBulkToken(serviceClient, callerId)
         : await takeRateLimitToken(serviceClient, `client:${callerId}`, 40, 1);
@@ -533,7 +499,7 @@ Deno.serve((request) =>
       return handleListDocuments(ctx, clientDocumentConfig(ctx), request, url.searchParams.get("clientId") ?? "");
     }
     if (action === "document_url") {
-      if (!(await takeDownloadToken(serviceClient, callerId))) {
+      if (!(await takeDownloadToken(serviceClient, callerId, downloadCeilingReached(serviceClient, callerId, DOWNLOADS_AN_HOUR)))) {
         return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
       }
       return handleDocumentUrl(ctx, clientDocumentConfig(ctx), request, url.searchParams.get("documentId") ?? "");

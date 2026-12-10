@@ -46,6 +46,8 @@ export const ADMIN_EVENTS = [
   "place_hold_lifted",
   // The extra fields on a form, the organisation's or one team's.
   "form_fields_saved",
+  // Someone reached the hourly ceiling on downloads: worth a look, as it is far more than a day's work.
+  "download_ceiling_reached",
 ] as const;
 export type AdminEvent = (typeof ADMIN_EVENTS)[number];
 
@@ -84,6 +86,11 @@ export function changedKeys(
  * Adds one line to the admin history. What happened has already happened, so
  * a failure here is logged and never undoes it.
  */
+/** The line written when someone reaches the hourly ceiling on downloads. */
+export function downloadCeilingReached(serviceClient: Pick<ServiceClient, "from">, callerId: string, limit: number): () => Promise<void> {
+  return () => logAdminEvent(serviceClient, { actor: callerId, action: "download_ceiling_reached", targetKind: "person", targetId: callerId, detail: { limit, per: "hour" } });
+}
+
 export async function logAdminEvent(serviceClient: Pick<ServiceClient, "from">, event: AdminEventInput): Promise<void> {
   try {
     const { error } = await serviceClient.from("admin_events").insert({

@@ -36,6 +36,8 @@ export function parseTemplateFolders(raw: unknown): { ok: true; folders: string[
       kept.set(typed.toLowerCase(), path);
     }
   }
+  // A template with no folders does nothing: deleting it is the way to have none.
+  if (kept.size === 0) return { ok: false, error: "A template needs at least one folder." };
   if (kept.size > MAX_TEMPLATE_FOLDERS) return { ok: false, error: `A template can hold at most ${MAX_TEMPLATE_FOLDERS} folders.` };
   return { ok: true, folders: [...kept.values()] };
 }

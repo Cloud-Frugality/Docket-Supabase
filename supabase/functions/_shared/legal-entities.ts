@@ -1,6 +1,6 @@
-// Listing and saving legal entities, shared by client_administration (a
-// client's) and team_administration (ours, client_id null). Each caller checks
-// its own grant first; this validates the row and keeps one default per side.
+// Listing and saving a client's legal entities, for client_administration.
+// The caller checks its own grant first; this validates the row and keeps one
+// default per client.
 import type { ServiceClient } from "./service-client.ts";
 import { entityDeactivateError, entityDeleteError, normalizeEntity } from "./engagement-rules.ts";
 import { isUniqueViolation, isUuid } from "./validation.ts";
@@ -36,11 +36,14 @@ export function entityOf(r: Record<string, unknown>) {
   };
 }
 
-/** One side's entities, default first, then by name. */
-export async function listEntities(serviceClient: ServiceClient, clientId: string | null): Promise<EntityResult> {
-  let query = serviceClient.from("legal_entities").select(COLUMNS);
-  query = clientId ? query.eq("client_id", clientId) : query.is("client_id", null);
-  const { data, error } = await query.order("is_default", { ascending: false }).order("registered_name");
+/** A client's entities, default first, then by name. */
+export async function listEntities(serviceClient: ServiceClient, clientId: string): Promise<EntityResult> {
+  const { data, error } = await serviceClient
+    .from("legal_entities")
+    .select(COLUMNS)
+    .eq("client_id", clientId)
+    .order("is_default", { ascending: false })
+    .order("registered_name");
   if (error) {
     console.error("listEntities:", error.message);
     return { status: 500, body: { error: "Unable to load the legal entities." } };
@@ -49,13 +52,13 @@ export async function listEntities(serviceClient: ServiceClient, clientId: strin
 }
 
 /**
- * Create (no entityId) or update one entity on one side. The first entity a
- * side gets becomes its default; `makeDefault` moves the default to it. A
+ * Create (no entityId) or update one of a client's entities. The first entity a
+ * client gets becomes its default; `makeDefault` moves the default to it. A
  * default cannot be switched off.
  */
 export async function saveEntity(
   serviceClient: ServiceClient,
-  clientId: string | null,
+  clientId: string,
   payload: Record<string, unknown>,
   callerId: string,
 ): Promise<EntityResult> {
@@ -70,9 +73,8 @@ export async function saveEntity(
   const makeDefault = payload.makeDefault === true;
   if (makeDefault && !isActive) return { status: 400, body: { error: "A switched-off entity cannot be the default." } };
 
-  let sideQuery = serviceClient.from("legal_entities").select("id, is_default");
-  sideQuery = clientId ? sideQuery.eq("client_id", clientId) : sideQuery.is("client_id", null);
-  const { data: side, error: sideError } = await sideQuery;
+  const { data: side, error: sideError } = await serviceClient
+    .from("legal_entities").select("id, is_default").eq("client_id", clientId);
   if (sideError) return { status: 500, body: { error: "Unable to load the legal entities." } };
   const existing = entityId ? (side ?? []).find((e) => e.id === entityId) : null;
   if (entityId && !existing) return { status: 404, body: { error: "Entity not found." } };
@@ -101,7 +103,7 @@ export async function saveEntity(
         client_id: clientId,
         ...details.value,
         is_active: isActive,
-        // The first on its side is the default: documents always have one.
+        // The client's first is its default: documents always have one.
         is_default: (side ?? []).length === 0,
         created_by: callerId,
       })
@@ -125,27 +127,18 @@ export async function saveEntity(
   return { status: 200, body: { message: "Entity saved.", id } };
 }
 
-/** Delete one of a side's entities, if nothing names it. */
-export async function deleteEntity(serviceClient: ServiceClient, clientId: string | null, entityId: unknown): Promise<EntityResult> {
+/** Delete one of a client's entities, if no engagement names it. */
+export async function deleteEntity(serviceClient: ServiceClient, clientId: string, entityId: unknown): Promise<EntityResult> {
   if (!isUuid(entityId)) return { status: 400, body: { error: "Invalid entityId." } };
-  let query = serviceClient.from("legal_entities").select("id, is_default").eq("id", entityId);
-  query = clientId ? query.eq("client_id", clientId) : query.is("client_id", null);
-  const { data: entity, error } = await query.maybeSingle();
+  const { data: entity, error } = await serviceClient
+    .from("legal_entities").select("id, is_default").eq("id", entityId).eq("client_id", clientId).maybeSingle();
   if (error) return { status: 500, body: { error: "Unable to load the entity." } };
   if (!entity) return { status: 404, body: { error: "Entity not found." } };
 
-  const count = { count: "exact" as const, head: true };
-  const [engagements, teams, people] = await Promise.all([
-    serviceClient.from("engagements").select("id", count).or(`our_entity_id.eq.${entityId},client_entity_id.eq.${entityId}`),
-    serviceClient.from("teams").select("id", count).eq("default_entity_id", entityId),
-    serviceClient.from("profiles").select("id", count).eq("employing_entity_id", entityId),
-  ]);
-  if (engagements.error || teams.error || people.error) return { status: 500, body: { error: "Unable to check where the entity is used." } };
-  const refused = entityDeleteError(entity.is_default === true, {
-    engagements: engagements.count ?? 0,
-    teams: teams.count ?? 0,
-    people: people.count ?? 0,
-  });
+  const engagements = await serviceClient
+    .from("engagements").select("id", { count: "exact", head: true }).eq("client_entity_id", entityId);
+  if (engagements.error) return { status: 500, body: { error: "Unable to check where the entity is used." } };
+  const refused = entityDeleteError(entity.is_default === true, engagements.count ?? 0);
   if (refused) return { status: 409, body: { error: refused } };
 
   const { error: deleteError } = await serviceClient.from("legal_entities").delete().eq("id", entityId);
@@ -157,16 +150,11 @@ export async function deleteEntity(serviceClient: ServiceClient, clientId: strin
   return { status: 200, body: { message: "Entity deleted." } };
 }
 
-/** The entity, if it's one of this side's live ones. Used to check an
- *  engagement's or team's default choice. */
-export async function isLiveEntityOf(
-  serviceClient: ServiceClient,
-  entityId: string,
-  clientId: string | null,
-): Promise<boolean> {
+/** Whether the entity is one of this client's live ones. Used to check an
+ *  engagement's choice. */
+export async function isLiveEntityOf(serviceClient: ServiceClient, entityId: string, clientId: string): Promise<boolean> {
   if (!isUuid(entityId)) return false;
-  let query = serviceClient.from("legal_entities").select("id").eq("id", entityId).eq("is_active", true);
-  query = clientId ? query.eq("client_id", clientId) : query.is("client_id", null);
-  const { data } = await query.maybeSingle();
+  const { data } = await serviceClient
+    .from("legal_entities").select("id").eq("id", entityId).eq("client_id", clientId).eq("is_active", true).maybeSingle();
   return !!data;
 }

@@ -11,6 +11,14 @@ export type EngagementStatus = (typeof ENGAGEMENT_STATUSES)[number];
 export const MAX_REFERENCE = 100;
 export const MAX_SHORT_NAME = 50;
 
+/**
+ * Why an engagement can't take a type that is switched off, or null. The type
+ * it already has stays allowed, so an unrelated edit still saves.
+ */
+export function switchedOffTypeRefusal(active: boolean, typeId: string, keptTypeId: string | null): string | null {
+  return active || typeId === keptTypeId ? null : "That engagement type is no longer in use.";
+}
+
 /** Case-insensitive match to the canonical spelling; null if invalid. */
 export function normalizeEngagementStatus(value: unknown): EngagementStatus | null {
   if (typeof value !== "string") return null;
@@ -130,16 +138,11 @@ export function entityDeactivateError(isDefault: boolean, willBeActive: boolean)
   return isDefault && !willBeActive ? "Make another entity the default before switching this one off." : null;
 }
 
-/** Why an entity can't be deleted, or null. Only one nothing names can go:
- *  the rest are switched off instead, so what points at them keeps its entity. */
-export function entityDeleteError(isDefault: boolean, uses: { engagements: number; teams: number; people: number }): string | null {
+/** Why an entity can't be deleted, or null. Only one no engagement names can
+ *  go: the rest are switched off instead, so those engagements keep their entity. */
+export function entityDeleteError(isDefault: boolean, engagements: number): string | null {
   if (isDefault) return "Make another entity the default before deleting this one.";
-  const named = [
-    uses.engagements > 0 ? "engagements" : "",
-    uses.teams > 0 ? "teams" : "",
-    uses.people > 0 ? "people" : "",
-  ].filter(Boolean);
-  return named.length > 0 ? `This entity is in use by ${named.join(" and ")}. Switch it off instead.` : null;
+  return engagements > 0 ? "This entity is in use by engagements. Switch it off instead." : null;
 }
 
 // Team rules, checked after the access role has said yes
@@ -172,8 +175,26 @@ export const ARCHIVED_CLIENT = "This client is archived. Restore it from Archive
 export const ARCHIVED_ENGAGEMENT = "This engagement is archived. Restore it from Archived in the tree's menu first.";
 
 /**
+ * Whether Can edit on an engagement counts for the caller: their access role
+ * must let them change it too. Own on Engagements is an engagement of a team
+ * of theirs.
+ */
+export function editsEngagement(canEdit: boolean, writeLevel: number, ofMyTeam: boolean): boolean {
+  return canEdit && (writeLevel >= 2 || (writeLevel > 0 && ofMyTeam));
+}
+
+/**
+ * Whether Archived offers Restore on a client. The restore goes by Clients
+ * write, so the list does too: at Own only a client the caller created.
+ */
+export function restoresClient(canEdit: boolean, writeLevel: number, createdByCaller: boolean): boolean {
+  return canEdit && (writeLevel >= 2 || (writeLevel > 0 && createdByCaller));
+}
+
+/**
  * Why the caller can't archive or restore an engagement, or null: whoever may
- * change it (Can edit on it), and its team's admins and global admins. An
+ * change it (Can edit on it, with Engagements write: editsEngagement), and its
+ * team's admins and global admins, who need only see it. An
  * engagement comes back only while its client is not archived.
  */
 export function engagementArchiveRefusal(

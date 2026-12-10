@@ -64,6 +64,20 @@ export function nextApprovalFor(input: {
   return mine.find((id) => !input.approvedIds.includes(id)) ?? null;
 }
 
+/**
+ * Whether the caller's Approve does something now, given they may decide. Where everyone must approve, while
+ * they have an approval left to give, or when nobody has: someone still to approve left the group or can no
+ * longer see the file, and the file would otherwise wait for good, so any approver's Approve settles it.
+ */
+export function approveCounts(input: {
+  requiresAll: boolean;
+  givesFor: string | null;
+  pool: readonly string[];
+  approvedIds: readonly string[];
+}): boolean {
+  return !input.requiresAll || input.givesFor !== null || outstandingApprovers(input.pool, input.approvedIds).length === 0;
+}
+
 /** A group's name as sent, or why it can't be used. */
 export function parseGroupName(raw: unknown): { ok: true; name: string } | { ok: false; error: string } {
   const name = typeof raw === "string" ? raw.trim().replace(/\s+/g, " ") : "";

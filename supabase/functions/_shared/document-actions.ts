@@ -18,7 +18,7 @@ import { documentStoragePath } from "./documents.ts";
 import { type BatchAction, type BatchItem } from "./document-list.ts";
 import { inspectionRefusal, SAME_FILE_NAME, type DocumentRecord } from "./document-rules.ts";
 import { placeHoldRefusal, submitRefusal } from "./file-approval.ts";
-import { disposalRefusal, extensionRefusal, MAX_DISPOSAL_REASON } from "./document-disposal.ts";
+import { disposalRefusal, extensionRefusal, latestRetention, MAX_DISPOSAL_REASON } from "./document-disposal.ts";
 import { pathInReach, placeRefusal, VIEW_ONLY } from "./document-access.ts";
 import { fileCanEdit, loadReach, placeFor, placeHold, registerFor, type Place } from "./document-access-load.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
@@ -60,8 +60,8 @@ export type Row = Record<string, unknown>;
 export const orgToday = async (serviceClient: ServiceClient) => appToday(new Date(), (await loadOrgLocale(serviceClient)).timeZone);
 
 /** One file as the register has it, or null when there is none the caller sees. */
-export async function readRegisterRow(serviceClient: ServiceClient, callerId: string, record: string, documentId: string) {
-  const { data, error } = await registerFor(serviceClient, callerId, REGISTER_COLUMNS)
+export async function readRegisterRow(serviceClient: ServiceClient, callerId: string, record: string, documentId: string, own = false) {
+  const { data, error } = await registerFor(serviceClient, callerId, REGISTER_COLUMNS, undefined, own)
     .eq("record", record)
     .eq("id", documentId)
     .maybeSingle();
@@ -90,12 +90,18 @@ export interface MutationContext {
   readLevel: number;
 }
 
-/** The file a mutation names, or the response that refuses it. */
-export async function namedFile(ctx: MutationContext): Promise<{ row: Row; table: string } | Response> {
+/** Whether a word names one of the two records. "constructor" and the like are not records. */
+export const isRegister = (record: string) => Object.hasOwn(REGISTER, record);
+
+/**
+ * The file a mutation names, or the response that refuses it. With `own`
+ * (Documents read at Own) only a file the caller started or reaches.
+ */
+export async function namedFile(ctx: MutationContext, own = false): Promise<{ row: Row; table: string } | Response> {
   const record = typeof ctx.payload.record === "string" ? ctx.payload.record : "";
   const documentId = typeof ctx.payload.documentId === "string" ? ctx.payload.documentId : "";
-  if (!(record in REGISTER) || !isUuid(documentId)) return jsonResponse({ error: "Invalid document." }, ctx.request, 400);
-  const { row, error } = await readRegisterRow(ctx.serviceClient, ctx.callerId, record, documentId);
+  if (!isRegister(record) || !isUuid(documentId)) return jsonResponse({ error: "Invalid document." }, ctx.request, 400);
+  const { row, error } = await readRegisterRow(ctx.serviceClient, ctx.callerId, record, documentId, own);
   if (error) return internalError(ctx.request, error, "read document");
   // A file the caller doesn't see reads as not there.
   if (!row) return jsonResponse({ error: "Document not found." }, ctx.request, 404);
@@ -141,7 +147,7 @@ export async function handleSubmit(ctx: MutationContext): Promise<Response> {
   const { serviceClient, callerId, request } = ctx;
   const file = await namedFile(ctx);
   if (file instanceof Response) return file;
-  const { row, table } = file;
+  const { row } = file;
   const viewOnly = await viewOnlyRefusal(ctx, row);
   if (viewOnly) return viewOnly;
   if (row.uploaded_by !== callerId && (await callerLevel(serviceClient, callerId, ENTITY, "write")) < LEVEL_ALL) {
@@ -152,27 +158,11 @@ export async function handleSubmit(ctx: MutationContext): Promise<Response> {
   const unchecked = inspectionRefusal(row.inspection, row.inspection_note);
   if (unchecked) return jsonResponse({ error: unchecked }, request, 409);
 
-  // A new round starts with nobody's approval.
-  const cleared = await serviceClient.from("document_approvals").delete().eq("record", String(row.record)).eq("document_id", String(row.id));
-  if (cleared.error) return internalError(request, cleared.error, "clear approvals");
-  // The state is checked again in the update, so two submits can't both land.
-  const { data, error } = await serviceClient
-    .from(table)
-    .update({
-      approval_state: "pending",
-      decided_for_group: false,
-      submitted_by: callerId,
-      submitted_at: new Date().toISOString(),
-      decided_by: null,
-      decided_for: null,
-      decided_at: null,
-      decision_comment: null,
-    })
-    .eq("id", row.id)
-    .in("approval_state", ["none", "sent_back"])
-    .select("id");
+  // The state is checked again as it changes, so two submits can't both land, and the last round's
+  // approvals go in the same step: a submit that loses clears nothing.
+  const { data: sent, error } = await serviceClient.rpc("submit_document", { p_version: row.id, p_by: callerId });
   if (error) return internalError(request, error, "submit document");
-  if (!data?.length) return jsonResponse({ error: "This file's approval changed just now. Reload and try again." }, request, 409);
+  if (sent !== true) return jsonResponse({ error: "This file's approval changed just now. Reload and try again." }, request, 409);
   await logDocumentEvent(serviceClient, row, "submitted", callerId);
   return jsonResponse({ message: "Sent for approval." }, request);
 }
@@ -216,6 +206,8 @@ export async function handleDispose(ctx: MutationContext): Promise<Response> {
   );
   if (refusal) return jsonResponse({ error: refusal }, request, 400);
 
+  const retainedUntil = latestRetention([kept(row), ...((versions.data ?? []) as Row[]).map(kept)]);
+
   const names = await buildDisplayNameMap(serviceClient, new Set([callerId]));
   // The rows and the disposal line go together; the database still refuses a held or retained version.
   const { data: paths, error } = await serviceClient.rpc("dispose_document_family", {
@@ -225,7 +217,7 @@ export async function handleDispose(ctx: MutationContext): Promise<Response> {
     p_document_type: row.document_type,
     p_client_name: row.client_name,
     p_record_name: row.record_name,
-    p_retained_until: row.retain_until,
+    p_retained_until: retainedUntil,
     p_reason: reason,
     p_by: callerId,
     p_by_name: names.get(callerId) ?? "Unknown",
@@ -248,15 +240,17 @@ export async function handleExtendRetention(ctx: MutationContext): Promise<Respo
   const { row, table } = file;
   const viewOnly = await viewOnlyRefusal(ctx, row);
   if (viewOnly) return viewOnly;
-  const refusal = extensionRefusal(
-    { archived: !!row.archived_at, retainUntil: typeof row.retain_until === "string" ? row.retain_until : null },
-    payload.retainUntil,
-    await orgToday(serviceClient),
-  );
+  // Retention is the file's: an older approved version keeps it when a newer one has none yet.
+  const versions = await serviceClient.from(table).select("retain_until").eq("file_id", row.family_id);
+  if (versions.error) return internalError(request, versions.error, "read document versions");
+  const until = latestRetention(((versions.data ?? []) as Row[]).map((v) => ({ onHold: false, retainUntil: typeof v.retain_until === "string" ? v.retain_until : null })));
+  const refusal = extensionRefusal({ archived: !!row.archived_at, retainUntil: until }, payload.retainUntil, await orgToday(serviceClient));
   if (refusal) return jsonResponse({ error: refusal }, request, 400);
-  const { error } = await serviceClient.from(table).update({ retain_until: payload.retainUntil }).eq("id", row.id);
+  // Every retained version is kept to the new day, so none comes due before the file does.
+  const { error } = await serviceClient.from(table).update({ retain_until: payload.retainUntil })
+    .eq("file_id", row.family_id).not("retain_until", "is", null);
   if (error) return internalError(request, error, "extend retention");
-  await logDocumentEvent(serviceClient, row, "retention_extended", callerId, `From ${row.retain_until} to ${payload.retainUntil}`);
+  await logDocumentEvent(serviceClient, row, "retention_extended", callerId, `From ${until} to ${payload.retainUntil}`);
   return jsonResponse({ message: "Retention extended." }, request);
 }
 
@@ -326,7 +320,7 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
   const to = payload.to && typeof payload.to === "object" ? payload.to as Row : null;
   const toRecord = to ? String(to.record) : fromRecord;
   const toId = to ? String(to.recordId) : String(row.record_id);
-  if (!(toRecord in REGISTER) || !isUuid(toId)) return jsonResponse({ error: "Invalid destination." }, request, 400);
+  if (!isRegister(toRecord) || !isUuid(toId)) return jsonResponse({ error: "Invalid destination." }, request, 400);
   const viewOnly = await viewOnlyRefusal(ctx, row);
   if (viewOnly) return viewOnly;
   // The name it goes by: its family's latest live version.
@@ -365,7 +359,7 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
     // Another file took the name there between the check and now.
     if (clashOf(error) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
     if (error) return internalError(request, error, "move document");
-    await logDocumentEvent(serviceClient, row, "moved", callerId, folderName ? `To ${folderName}` : "Out of its folder");
+    await logDocumentEvent(serviceClient, row, "moved", callerId, folderName ? `To "${folderName}"` : "Out of its folder");
     return jsonResponse({ message: "Document moved." }, request);
   }
 
@@ -392,7 +386,7 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
     return internalError(request, typesError, "read document categories");
   }
   if (!offered.includes(String(row.document_type))) {
-    return jsonResponse({ error: `${row.document_type} is not a category offered on ${target.name}. Change the file's category first, then move it.` }, request, 400);
+    return jsonResponse({ error: `"${row.document_type}" is not a category offered on "${target.name}". Change the file's category first, then move it.` }, request, 400);
   }
 
   // A client's files and an engagement's are kept in different buckets, so
@@ -407,9 +401,11 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
     }
   };
   if (source.bucket !== dest.bucket) {
-    const versions = await serviceClient.from(source.table).select("storage_path").eq("file_id", row.family_id);
+    const versions = await serviceClient.from(source.table).select("storage_path, inspection").eq("file_id", row.family_id);
     if (versions.error) return internalError(request, versions.error, "read document versions");
     for (const version of (versions.data ?? []) as Row[]) {
+      // A version refused on inspection has no stored file left to take across.
+      if (version.inspection === "refused") continue;
       const path = String(version.storage_path);
       const { error } = await serviceClient.storage.from(source.bucket).move(path, path, { destinationBucket: dest.bucket });
       if (error) {
@@ -436,7 +432,7 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
     { ...row, record: toRecord },
     "moved",
     callerId,
-    `From ${row.record_name} to ${target.name}${folderName ? `, ${folderName}` : ""}. Approval starts again.`,
+    `From "${row.record_name}" to "${target.name}"${folderName ? `, "${folderName}"` : ""}. Approval starts again.`,
   );
   return jsonResponse({ message: "Document moved." }, request);
 }
@@ -537,7 +533,7 @@ export async function handleCopyDocument(ctx: MutationContext): Promise<Response
   const to = payload.to && typeof payload.to === "object" ? payload.to as Row : null;
   const toRecord = to ? String(to.record) : fromRecord;
   const toId = to ? String(to.recordId) : String(source.record_id);
-  if (!(toRecord in REGISTER) || !isUuid(toId)) return jsonResponse({ error: "Invalid destination." }, request, 400);
+  if (!isRegister(toRecord) || !isUuid(toId)) return jsonResponse({ error: "Invalid destination." }, request, 400);
   let folderId: string | null = null;
   let folderName: string | null = null;
   if (payload.folderId !== null && payload.folderId !== undefined) {
@@ -561,7 +557,7 @@ export async function handleCopyDocument(ctx: MutationContext): Promise<Response
     return internalError(request, typesError, "read document categories");
   }
   if (!offered.includes(String(source.document_type))) {
-    return jsonResponse({ error: `${source.document_type} is not a category offered on ${target.name}. Change the file's category first, then copy it.` }, request, 400);
+    return jsonResponse({ error: `"${source.document_type}" is not a category offered on "${target.name}". Change the file's category first, then copy it.` }, request, 400);
   }
   const dest = REGISTER[toRecord];
   try {
@@ -605,13 +601,13 @@ export async function handleCopyDocument(ctx: MutationContext): Promise<Response
     if (clashOf(insertError) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
     return internalError(request, insertError, "copy document");
   }
-  const where = `${target.name}${folderName ? `, ${folderName}` : ""}`;
+  const where = `"${target.name}"${folderName ? `, "${folderName}"` : ""}`;
   await logDocumentEvent(
     serviceClient,
     { record: toRecord, id: inserted.id, family_id: inserted.family_id, file_name: source.file_name },
     "copied",
     callerId,
-    `From ${source.record_name}`,
+    `From "${source.record_name}"`,
   );
   await logDocumentEvent(serviceClient, source, "copied", callerId, `To ${where}`);
   return jsonResponse({ message: "Document copied.", id: inserted.id }, request);

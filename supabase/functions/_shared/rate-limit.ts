@@ -28,9 +28,23 @@ export async function takeRateLimitToken(
 // Reads have their own buckets, apart from changes and generous: someone
 // working by hand never empties one, a script pulling everything does.
 
-/** One token for a download link: a burst of 300, then 5 a second. */
-export function takeDownloadToken(serviceClient: Pick<ServiceClient, "rpc">, callerId: string): Promise<boolean> {
-  return takeRateLimitToken(serviceClient, `download:${callerId}`, 300, 5);
+/** How many files one person may fetch in an hour. A whole client is more than this; a day's work is not. */
+export const DOWNLOADS_AN_HOUR = 1000;
+
+/**
+ * One token for a download link: a burst of 300, then 5 a second, and no more
+ * than DOWNLOADS_AN_HOUR in any hour. The first refusal at the hourly ceiling
+ * calls `onCeiling`, once an hour, so it can be written down for the admins.
+ */
+export async function takeDownloadToken(
+  serviceClient: Pick<ServiceClient, "rpc">,
+  callerId: string,
+  onCeiling?: () => Promise<void>,
+): Promise<boolean> {
+  if (!(await takeRateLimitToken(serviceClient, `download:${callerId}`, 300, 5))) return false;
+  if (await takeRateLimitToken(serviceClient, `download-hour:${callerId}`, DOWNLOADS_AN_HOUR, DOWNLOADS_AN_HOUR / 3600)) return true;
+  if (onCeiling && await takeRateLimitToken(serviceClient, `download-flag:${callerId}`, 1, 1 / 3600)) await onCeiling();
+  return false;
 }
 
 /** One token for a read that walks the whole register: a burst of 60, then 2 a second. */

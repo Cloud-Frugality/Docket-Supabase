@@ -82,6 +82,21 @@ export function isEmail(value: string): boolean {
   return EMAIL_RE.test(value);
 }
 
+// Postgres foreign key violation: a row named something that is not there (any more).
+export function isMissingReference(error: unknown): boolean {
+  return (
+    typeof error === "object" && error !== null &&
+    (error as { code?: unknown }).code === "23503"
+  );
+}
+
+// A value for .ilike() that matches only itself, whatever its case: in a LIKE
+// pattern _ and % stand for any character, so "a_b@x.com" would match
+// "a.b@x.com" too. (PostgREST also reads * as %, and that has no escape.)
+export function likeExact(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 // A two-letter ISO country code (letters only), case-insensitive.
 export function isCountryCode(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z]{2}$/.test(value.trim());

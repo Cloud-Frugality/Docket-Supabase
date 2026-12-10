@@ -17,7 +17,6 @@ declare
   p_ahmed uuid := (select id from public.profiles where email = 'ahmed.patel@example.com');
   v_org uuid := (select id from public.organisations order by created_at limit 1);
   t_cx uuid; t_marketing uuid; t_hr uuid;
-  u_consulting uuid; u_marketing uuid; u_people uuid;
   ty_ps uuid := (select id from public.engagement_types where name = 'Professional Services');
   ty_ms uuid := (select id from public.engagement_types where name = 'Managed Services');
   ty_poc uuid := (select id from public.engagement_types where name = 'Proof of Concept');
@@ -35,15 +34,12 @@ begin
 
   -- ------------------------------------------------------------ teams
   -- Three teams, each with a team admin.
-  insert into public.business_units (organisation_id, name, sort_order) values (v_org, 'Consulting', 1) returning id into u_consulting;
-  insert into public.business_units (organisation_id, name, sort_order) values (v_org, 'Marketing', 2) returning id into u_marketing;
-  insert into public.business_units (organisation_id, name, sort_order) values (v_org, 'People', 3) returning id into u_people;
-  insert into public.teams (organisation_id, name, country_code, business_unit_id, created_by)
-    values (v_org, 'CX & Design', 'ZA', u_consulting, v_admin) returning id into t_cx;
-  insert into public.teams (organisation_id, name, country_code, business_unit_id, default_currency, created_by)
-    values (v_org, 'Marketing', 'GB', u_marketing, 'GBP', v_admin) returning id into t_marketing;
-  insert into public.teams (organisation_id, name, country_code, business_unit_id, created_by)
-    values (v_org, 'HR', 'ZA', u_people, v_admin) returning id into t_hr;
+  insert into public.teams (organisation_id, name, country_code, created_by)
+    values (v_org, 'CX & Design', 'ZA', v_admin) returning id into t_cx;
+  insert into public.teams (organisation_id, name, country_code, created_by)
+    values (v_org, 'Marketing', 'GB', v_admin) returning id into t_marketing;
+  insert into public.teams (organisation_id, name, country_code, created_by)
+    values (v_org, 'HR', 'ZA', v_admin) returning id into t_hr;
   insert into public.team_members (team_id, user_id, role, created_by) values
     (t_cx, v_admin, 'team_admin', v_admin), (t_cx, p_thandi, 'team_admin', v_admin),
     (t_cx, p_liam, 'member', v_admin), (t_cx, p_emma, 'member', v_admin),
@@ -73,8 +69,7 @@ begin
   -- ------------------------------------------------------------ legal entities
   -- Every client's default entity, named after it (the app makes one on
   -- create); Meridian also contracts through a second group company and trades
-  -- under a shorter name. Ours: two companies, one the default, with sample
-  -- numbers and addresses for a global admin to replace.
+  -- under a shorter name.
   insert into public.legal_entities (organisation_id, client_id, registered_name, country_code, is_default, created_by)
     select v_org, c.id, c.name, c.country_code, true, v_admin from public.clients c;
   update public.legal_entities set registered_name = 'Meridian Bank Limited', trading_name = 'Meridian Bank',
@@ -82,22 +77,17 @@ begin
   insert into public.legal_entities (organisation_id, client_id, registered_name, trading_name, registration_number, country_code, created_by)
     values (v_org, c_meridian, 'Meridian Insurance (Pty) Ltd', 'Meridian Insure', '2004/012345/07', 'ZA', v_admin);
   update public.legal_entities set registration_number = '2009/123456/07' where client_id = c_atlas;
-  insert into public.legal_entities (organisation_id, client_id, registered_name, registration_number, tax_number, address_line_1, country_code, is_default, created_by) values
-    (v_org, null, 'NTT Ltd', 'SAMPLE-0001', 'SAMPLE-TAX-0001', 'Sample address: replace with the registered address', 'GB', true, v_admin),
-    (v_org, null, 'NTT Data South Africa (Pty) Ltd', 'SAMPLE-0002', 'SAMPLE-TAX-0002', 'Sample address: replace with the registered address', 'ZA', false, v_admin);
 
-  -- People's working details: phones, countries and the company each
-  -- signs for. Phones are sample numbers.
-  update public.profiles p set phone = d.ph, country_code = d.c,
-         employing_entity_id = (select id from public.legal_entities where client_id is null and registered_name = d.e)
+  -- People's working details: phones and countries. Phones are sample numbers.
+  update public.profiles p set phone = d.ph, country_code = d.c
     from (values
-      ('thandi.mokoena@example.com', 'Client Director', '+27820000001', 'ZA', 'NTT Data South Africa (Pty) Ltd'),
-      ('liam.oconnor@example.com', 'Solutions Architect', '+447700900001', 'GB', 'NTT Ltd'),
-      ('priya.naidoo@example.com', 'Marketing Lead', '+27820000002', 'ZA', 'NTT Data South Africa (Pty) Ltd'),
-      ('sipho.dlamini@example.com', 'Account Manager', '+254700000001', 'KE', 'NTT Ltd'),
-      ('emma.vandermerwe@example.com', 'UX Designer', '+447700900002', 'GB', 'NTT Ltd'),
-      ('ahmed.patel@example.com', 'HR Business Partner', '+27820000003', 'ZA', 'NTT Data South Africa (Pty) Ltd')
-    ) as d(email, t, ph, c, e)
+      ('thandi.mokoena@example.com', 'Client Director', '+27820000001', 'ZA'),
+      ('liam.oconnor@example.com', 'Solutions Architect', '+447700900001', 'GB'),
+      ('priya.naidoo@example.com', 'Marketing Lead', '+27820000002', 'ZA'),
+      ('sipho.dlamini@example.com', 'Account Manager', '+254700000001', 'KE'),
+      ('emma.vandermerwe@example.com', 'UX Designer', '+447700900002', 'GB'),
+      ('ahmed.patel@example.com', 'HR Business Partner', '+27820000003', 'ZA')
+    ) as d(email, t, ph, c)
    where p.email = d.email;
   update public.profiles set can_sign = true, signing_limit = 5000000 where email = 'thandi.mokoena@example.com';
   update public.profiles set can_sign = true where id = v_admin;
