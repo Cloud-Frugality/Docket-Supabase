@@ -12,7 +12,8 @@ import { listJobs, readJob } from "../_shared/job-store.ts";
 import { disposalTeams } from "../_shared/document-disposal.ts";
 import { pathInReach } from "../_shared/document-access.ts";
 import { registerFor } from "../_shared/document-access-load.ts";
-import { logDocumentEvent } from "../_shared/document-events-log.ts";
+import { fileEntry, logDocumentEvent } from "../_shared/document-events-log.ts";
+import { writeAudit } from "../_shared/audit.ts";
 import { ENTITY, isRegister, readRegisterRow, REGISTER, type Row } from "../_shared/document-actions.ts";
 import { MAX_PAGE, MAX_OFFSET, type Reader } from "./reading.ts";
 import { standingOn } from "./approvals.ts";
@@ -41,6 +42,14 @@ export async function handleChanges(reader: Reader, request: Request, params: UR
   return jsonResponse({ ...summariseChanges(lines, since), latest }, request);
 }
 
+/** A version whose row is there but whose stored contents are not. */
+export const STORED_FILE_MISSING = "This version's contents are missing from Docket's storage, so it can't be opened. Ask an administrator to look into it.";
+
+/**
+ * GET ?action=document_url&record=&documentId=: a link to a file's bytes, good for a minute. With
+ * `purpose=preview` the file is being looked at in the app, not opened: the audit log notes `viewed` and the
+ * file's history is left alone. `purpose=assistant` is the mcp function reading it for the person, noted the same way.
+ */
 export async function handleUrl(reader: Reader, request: Request, params: URLSearchParams, readLevel: number) {
   const { serviceClient, callerId } = reader;
   const record = params.get("record") ?? "";
@@ -64,8 +73,19 @@ export async function handleUrl(reader: Reader, request: Request, params: URLSea
     .storage
     .from(cfg.bucket)
     .createSignedUrl(String(stored.storage_path), 60, { download: String(row.file_name) });
-  if (signError || !signed?.signedUrl) return internalError(request, signError, "sign document");
-  await logDocumentEvent(serviceClient, row, "opened", callerId);
+  if (signError || !signed?.signedUrl) {
+    // The row is there but its bytes are not: say so, rather than that something went wrong.
+    if (/not.?found/i.test(String((signError as { message?: unknown } | null)?.message ?? ""))) {
+      console.error("stored file missing:", record, documentId);
+      return jsonResponse({ error: STORED_FILE_MISSING }, request, 404);
+    }
+    return internalError(request, signError, "sign document");
+  }
+  const purpose = params.get("purpose");
+  if (purpose === "preview") await writeAudit(serviceClient, fileEntry(row, "viewed", callerId));
+  // Read by an assistant for the person: looked at, as a preview is, and said so.
+  else if (purpose === "assistant") await writeAudit(serviceClient, fileEntry(row, "viewed", callerId, "Read by an assistant."));
+  else await logDocumentEvent(serviceClient, row, "opened", callerId);
   return jsonResponse({ url: signed.signedUrl, fileName: row.file_name }, request);
 }
 

@@ -14,6 +14,9 @@ import { findsDue, lastFromDay } from "../_shared/document-find.ts";
 import { clientsFor, documentMarks, engagementsFor, folderPaths, foldersFor, placesFor, registerFor } from "../_shared/document-access-load.ts";
 import { moveTargets } from "../_shared/document-move.ts";
 import { ENTITY, folderOwner, isRegister, moverOf, REGISTER_COLUMNS, type Row } from "../_shared/document-actions.ts";
+import { loadLayout } from "../_shared/form-field-sets.ts";
+import { shownStandard, standardFromRow } from "../_shared/form-fields.ts";
+import type { ServiceClient } from "../_shared/service-client.ts";
 import { MAX_PAGE, MAX_OFFSET, BAD_VALUE, type Reader, scopeOf, readerZoneOf, inTeam, NO_FILTERS, namesFor, toDocument } from "./reading.ts";
 
 export async function handleList(reader: Reader, request: Request, params: URLSearchParams, removed = false) {
@@ -183,6 +186,32 @@ export async function handleBinTree(reader: Reader, request: Request, uploader: 
   }, request);
 }
 
+// What every folder list reads of a folder beyond its place.
+const FOLDER_COLUMNS = "id, code, parent_id, name, restricted, custom, standard, created_at, created_by, updated_at, updated_by";
+
+/**
+ * How each folder of a list goes to the app: its ID, its answers to the standard fields on the folder form and
+ * to the extra ones, and who made and last changed it. Throws on a database error.
+ */
+async function folderDetails(serviceClient: ServiceClient, folders: readonly Row[]): Promise<(f: Row) => Record<string, unknown>> {
+  const [layout, names] = await Promise.all([
+    loadLayout(serviceClient, "folder"),
+    buildDisplayNameMap(serviceClient, folders.flatMap((f) => [f.created_by, f.updated_by]).filter((id): id is string => typeof id === "string")),
+  ]);
+  const by = (id: unknown) => (typeof id === "string" ? (names.get(id) ?? "Unknown") : null);
+  return (f) => ({
+    // The ID Docket gave it, which never changes.
+    code: f.code,
+    standard: shownStandard("folder", layout, standardFromRow("folder", f)),
+    custom: f.custom && typeof f.custom === "object" ? f.custom : {},
+    createdAtUtc: f.created_at,
+    createdByDisplayName: by(f.created_by),
+    // One never changed was last modified when it was made.
+    modifiedAtUtc: f.updated_at ?? f.created_at,
+    modifiedByDisplayName: by(f.updated_by ?? f.created_by),
+  });
+}
+
 /** Every folder the caller sees on one client or engagement. The page nests them by parent. */
 export async function handleFolders(reader: Reader, request: Request, params: URLSearchParams) {
   const { serviceClient } = reader;
@@ -192,7 +221,7 @@ export async function handleFolders(reader: Reader, request: Request, params: UR
   const { timeZone, foldersEnabled } = await loadOrgLocale(serviceClient);
   if (!foldersEnabled) return jsonResponse({ folders: [] }, request);
   const [{ data, error }, files] = await Promise.all([
-    foldersFor(serviceClient, reader.callerId, "id, parent_id, name, restricted, custom")
+    foldersFor(serviceClient, reader.callerId, FOLDER_COLUMNS)
       .eq(folderOwner(record), recordId)
       .order("name"),
     // The files the caller's list would show here, so a count never gives away one it hides.
@@ -207,6 +236,12 @@ export async function handleFolders(reader: Reader, request: Request, params: UR
   const marks = await serviceClient.rpc("folder_marks_for", { p_user: reader.callerId, p_folders: ((data ?? []) as Row[]).map((f) => f.id) });
   if (marks.error) return internalError(request, marks.error, "folder marks");
   const shared = new Set(((marks.data ?? []) as Row[]).filter((m) => m.shared === true).map((m) => String(m.folder_id)));
+  let details;
+  try {
+    details = await folderDetails(serviceClient, (data ?? []) as Row[]);
+  } catch (detailsError) {
+    return internalError(request, detailsError, "folder details");
+  }
   return jsonResponse({
     folders: ((data ?? []) as Row[])
       .map((f) => ({
@@ -216,7 +251,7 @@ export async function handleFolders(reader: Reader, request: Request, params: UR
         restricted: f.restricted === true,
         shared: shared.has(String(f.id)),
         files: inFolder.get(String(f.id)) ?? 0,
-        custom: f.custom && typeof f.custom === "object" ? f.custom : {},
+        ...details(f),
       })),
   }, request);
 }
@@ -239,7 +274,7 @@ export async function handleFoldersOf(reader: Reader, request: Request, params: 
   const list = ids.join(",");
   const [found, files] = await Promise.all([
     selectAllRows(() =>
-      foldersFor(serviceClient, callerId, "id, parent_id, name, restricted, custom, client_id, engagement_id")
+      foldersFor(serviceClient, callerId, `${FOLDER_COLUMNS}, client_id, engagement_id`)
         .or(`client_id.in.(${list}),engagement_id.in.(${list})`)
         .order("name").order("id")),
     // The files the caller's list would show in each, so a count never gives away one it hides.
@@ -254,6 +289,12 @@ export async function handleFoldersOf(reader: Reader, request: Request, params: 
   const marks = await serviceClient.rpc("folder_marks_for", { p_user: callerId, p_folders: found.data.map((f) => f.id) });
   if (marks.error) return internalError(request, marks.error, "folder marks");
   const shared = new Set(((marks.data ?? []) as Row[]).filter((m) => m.shared === true).map((m) => String(m.folder_id)));
+  let details;
+  try {
+    details = await folderDetails(serviceClient, found.data);
+  } catch (detailsError) {
+    return internalError(request, detailsError, "folder details");
+  }
   for (const f of found.data) {
     records[String(f.client_id ?? f.engagement_id)]?.push({
       id: f.id,
@@ -262,7 +303,7 @@ export async function handleFoldersOf(reader: Reader, request: Request, params: 
       restricted: f.restricted === true,
       shared: shared.has(String(f.id)),
       files: inFolder.get(String(f.id)) ?? 0,
-      custom: f.custom && typeof f.custom === "object" ? f.custom : {},
+      ...details(f),
     });
   }
   return jsonResponse({ records }, request);
@@ -273,11 +314,17 @@ export async function handleAllFolders(reader: Reader, request: Request) {
   const { serviceClient, callerId, teamId } = reader;
   if (!(await loadOrgLocale(serviceClient)).foldersEnabled) return jsonResponse({ folders: [] }, request);
   const { data, error } = await selectAllRows(() => {
-    const q = foldersFor(serviceClient, callerId, "id, parent_id, name, restricted, client_id, engagement_id, custom");
+    const q = foldersFor(serviceClient, callerId, `${FOLDER_COLUMNS}, client_id, engagement_id`);
     // A folder keeps its record's team.
     return (teamId ? q.eq("team_id", teamId) : q).order("id");
   });
   if (error) return internalError(request, error, "document folders");
+  let details;
+  try {
+    details = await folderDetails(serviceClient, data as Row[]);
+  } catch (detailsError) {
+    return internalError(request, detailsError, "folder details");
+  }
   return jsonResponse({
     folders: (data as Row[])
       .map((f) => ({
@@ -287,7 +334,7 @@ export async function handleAllFolders(reader: Reader, request: Request) {
         restricted: f.restricted === true,
         record: f.client_id ? "client" : "engagement",
         recordId: f.client_id ?? f.engagement_id,
-        custom: f.custom && typeof f.custom === "object" ? f.custom : {},
+        ...details(f),
       })),
   }, request);
 }

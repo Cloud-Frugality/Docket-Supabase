@@ -1,7 +1,7 @@
 // Rules for every path that writes an engagement or a client, plus the team
 // rules that sit on top of the access roles. Only imports import-free _shared
 // modules, so the tests run this file.
-import { MAX_NAME, MAX_TEXT, isCountryCode, isDisplayName, isEmail, isIsoDateString, overMaxLength } from "./validation.ts";
+import { MAX_NAME, isCountryCode, isDisplayName, overMaxLength } from "./validation.ts";
 import type { CallerTeams } from "./permissions.ts";
 
 // Stored lowercase; the app labels them.
@@ -9,7 +9,6 @@ export const ENGAGEMENT_STATUSES = ["prospective", "active", "closed"] as const;
 export type EngagementStatus = (typeof ENGAGEMENT_STATUSES)[number];
 
 export const MAX_REFERENCE = 100;
-export const MAX_SHORT_NAME = 50;
 
 /**
  * Why an engagement can't take a type that is switched off, or null. The type
@@ -26,51 +25,16 @@ export function normalizeEngagementStatus(value: unknown): EngagementStatus | nu
   return ENGAGEMENT_STATUSES.find((status) => status === needle) ?? null;
 }
 
-/** null when the input may become an engagement row, else the 400 message.
- *  The type and team are ids, checked against their tables by the caller. */
-export function engagementInputError(input: {
-  engagementName: string;
-  startDate: string;
-  endDate: string;
-  countryCode: string;
-  reference: string;
-  description: string;
-}): string | null {
+/** null when the name may be an engagement's, else the 400 message. The type and
+ *  team are ids, checked against their tables by the caller, and the rest of the
+ *  form is its standard fields (form-fields.ts). */
+export function engagementInputError(input: { engagementName: string }): string | null {
   if (!isDisplayName(input.engagementName)) {
     return "engagementName must contain at least one letter or number.";
   }
   if (overMaxLength(input.engagementName, MAX_NAME)) {
     return "engagementName is too long.";
   }
-  if (!isCountryCode(input.countryCode)) {
-    return "countryCode must be two letters.";
-  }
-  if (!isIsoDateString(input.startDate) || !isIsoDateString(input.endDate)) {
-    return "Dates must be yyyy-MM-dd.";
-  }
-  if (input.endDate < input.startDate) {
-    return "endDate cannot be before startDate.";
-  }
-  if (overMaxLength(input.reference, MAX_REFERENCE)) {
-    return `reference must be ${MAX_REFERENCE} characters or fewer.`;
-  }
-  if (overMaxLength(input.description, MAX_TEXT)) {
-    return `description must be ${MAX_TEXT} characters or fewer.`;
-  }
-  return null;
-}
-
-/** The optional client details, or the 400 message. Registration details live
- *  on the client's legal entities. */
-export function clientDetailsError(input: {
-  shortName: string;
-  primaryContactName: string;
-  primaryContactEmail: string;
-}): string | null {
-  if (overMaxLength(input.shortName, MAX_SHORT_NAME)) return `shortName must be ${MAX_SHORT_NAME} characters or fewer.`;
-  if (overMaxLength(input.primaryContactName, MAX_NAME)) return "primaryContactName is too long.";
-  if (input.primaryContactEmail && !isEmail(input.primaryContactEmail)) return "primaryContactEmail is not an email address.";
-  if (overMaxLength(input.primaryContactEmail, MAX_NAME)) return "primaryContactEmail is too long.";
   return null;
 }
 

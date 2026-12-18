@@ -34,7 +34,9 @@ import type { ServiceClient } from "./service-client.ts";
 import { fileCanEdit, placeFor, placeHold, registerFor } from "./document-access-load.ts";
 import { VIEW_ONLY } from "./document-access.ts";
 import { selectAllRows } from "./paging.ts";
-import { logDocumentEvent } from "./document-events-log.ts";
+import { fileEntry, logDocumentEvent } from "./document-events-log.ts";
+import { writeAudit } from "./audit.ts";
+import { audited } from "./audit-guard.ts";
 import { checkOutRefusal, liveCheckout, type Checkout } from "./document-checkout.ts";
 import { queueJob } from "./job-store.ts";
 
@@ -330,12 +332,14 @@ export async function handleListDocuments(
 }
 
 /** GET ?documentId= a signed URL rather than the bytes. It expires in a
- *  minute so it can't be shared onward. */
+ *  minute so it can't be shared onward. With `preview` the file is being
+ *  looked at in the app, not opened: the audit log notes `viewed`. */
 export async function handleDocumentUrl(
   ctx: DocumentHandlerContext,
   cfg: DocumentEntityConfig,
   request: Request,
   documentIdRaw: string,
+  preview = false,
 ): Promise<Response> {
   const documentId = documentIdRaw.trim();
   if (!isUuid(documentId)) {
@@ -372,7 +376,8 @@ export async function handleDocumentUrl(
   if (signError || !signed?.signedUrl) {
     return internalError(request, signError, `sign ${cfg.entityLabel} document`);
   }
-  await logDocumentEvent(ctx.serviceClient, historyOf(cfg, doc), "opened", ctx.callerId);
+  if (preview && cfg.record !== "feature_request") await writeAudit(ctx.serviceClient, fileEntry(historyOf(cfg, doc), "viewed", ctx.callerId));
+  else await logDocumentEvent(ctx.serviceClient, historyOf(cfg, doc), "opened", ctx.callerId);
   return jsonResponse({ url: signed.signedUrl, fileName: doc.file_name }, request);
 }
 
@@ -999,16 +1004,20 @@ export async function handleDeleteDocument(
   if (doc.archived_at) return jsonResponse({ message: "Document removed." }, request);
   const documentId = doc.id;
 
-  const { error: archiveError } = await ctx.serviceClient
-    .from(cfg.table)
-    .update({ archived_at: new Date().toISOString(), archived_by: ctx.callerId })
-    .eq("id", documentId);
-  // Without this version the file goes by its earlier version's name, which another file here may now have.
-  if (clashOf(archiveError) === "name") {
-    return jsonResponse({ error: "Another file here now has the name this file's earlier version had, so it can't be deleted. Rename or move that file first." }, request, 409);
-  }
-  if (archiveError) return internalError(request, archiveError, `remove ${cfg.entityLabel} document`);
-  await logDocumentEvent(ctx.serviceClient, historyOf(cfg, doc), "removed", ctx.callerId);
+  // A delete is in the audit log before it happens.
+  const failed = await audited(ctx.serviceClient, request, fileEntry(historyOf(cfg, doc), "removed", ctx.callerId), async () => {
+    const { error: archiveError } = await ctx.serviceClient
+      .from(cfg.table)
+      .update({ archived_at: new Date().toISOString(), archived_by: ctx.callerId })
+      .eq("id", documentId);
+    // Without this version the file goes by its earlier version's name, which another file here may now have.
+    if (clashOf(archiveError) === "name") {
+      return jsonResponse({ error: "Another file here now has the name this file's earlier version had, so it can't be deleted. Rename or move that file first." }, request, 409);
+    }
+    return archiveError ? internalError(request, archiveError, `remove ${cfg.entityLabel} document`) : null;
+  });
+  if (failed) return failed;
+  await logDocumentEvent(ctx.serviceClient, historyOf(cfg, doc), "removed", ctx.callerId, null, true);
 
   return jsonResponse({ message: "Document removed." }, request);
 }
@@ -1161,11 +1170,15 @@ export async function handlePurgeDocument(
   }
   if (held) return jsonResponse({ error: held }, request, 403);
 
-  const { error: deleteError } = await ctx.serviceClient.from(cfg.table).delete().eq("id", documentId);
-  if (deleteError) return internalError(request, deleteError, `delete ${cfg.entityLabel} document`);
+  // A delete is in the audit log before it happens.
+  const failed = await audited(ctx.serviceClient, request, fileEntry(historyOf(cfg, doc), "deleted", ctx.callerId), async () => {
+    const { error: deleteError } = await ctx.serviceClient.from(cfg.table).delete().eq("id", documentId);
+    return deleteError ? internalError(request, deleteError, `delete ${cfg.entityLabel} document`) : null;
+  });
+  if (failed) return failed;
   const { error: storageError } = await ctx.serviceClient.storage.from(cfg.bucket).remove([doc.storage_path]);
   if (storageError) console.error(`delete ${cfg.entityLabel} document: 1 stored file left behind`, storageError.message);
-  await logDocumentEvent(ctx.serviceClient, historyOf(cfg, doc), "deleted", ctx.callerId);
+  await logDocumentEvent(ctx.serviceClient, historyOf(cfg, doc), "deleted", ctx.callerId, null, true);
 
   return jsonResponse({ message: "Document deleted." }, request);
 }

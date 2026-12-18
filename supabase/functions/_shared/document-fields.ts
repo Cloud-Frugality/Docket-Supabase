@@ -1,7 +1,9 @@
 // The fields a document category asks for, and what a file answers. No
 // database here, so the tests run this file.
 
-export const FIELD_TYPES = ["text", "number", "date", "choice"] as const;
+import { isCountryCode } from "./validation.ts";
+
+export const FIELD_TYPES = ["text", "number", "date", "choice", "country"] as const;
 export type FieldType = (typeof FIELD_TYPES)[number];
 
 export const MAX_CATEGORY_FIELDS = 12;
@@ -25,7 +27,7 @@ export type DateMode = (typeof DATE_MODES)[number];
  * Everything after `required` is a setting that narrows the answer or says how it is asked; each is
  * left out when it is not set, so a field without any is the shape it always was. An answer is
  * always text: a date and time as 2026-12-10T14:30, a range as 2026-01-01/2026-03-31, several
- * choices as "A; B" in the field's own order.
+ * choices as "A; B" in the field's own order, a country as its two-letter code in capitals.
  */
 export interface CategoryField {
   key: string;
@@ -68,7 +70,10 @@ export interface CategoryField {
   search?: "on" | "off";
   /** Choice: what is picked shows as pills. Only how it is drawn. */
   pills?: true;
-  /** Shown, asked and kept only while another field of the form has one of these answers; no answers named is any answer. */
+  /**
+   * Shown, asked and kept only while another field of the form has one of these answers; no answers named is any answer.
+   * The other field is an extra field's key or one of the form's own fields as `built-in:<id>` (form-fields.ts).
+   */
   showWhen?: { key: string; values: string[] };
   /** Text and number: no two records may hold the same answer, capitals aside (form-field-sets.ts, takenAnswer). */
   unique?: true;
@@ -100,6 +105,8 @@ export const MAX_FIELD_OTHER_LENGTH = 200;
 const KEY = /^[a-z0-9-]{1,40}$/;
 /** What a field key looks like: lower-case letters, digits and hyphens. */
 export const isFieldKey = (value: unknown): value is string => typeof value === "string" && KEY.test(value);
+/** What one of a form's own fields looks like in a "show only when" rule: `built-in:<id>` (BUILT_IN_FIELDS in form-fields.ts). */
+export const isBuiltInKey = (value: unknown): value is string => typeof value === "string" && /^built-in:[a-z-]{1,40}$/.test(value);
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const text = (value: unknown) => (typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "");
 
@@ -146,7 +153,7 @@ function parseSettings(field: CategoryField, row: Record<string, unknown>): stri
 
   if (row.showWhen && typeof row.showWhen === "object") {
     const when = row.showWhen as Record<string, unknown>;
-    if (!isFieldKey(when.key) || when.key === field.key) return `${name} can't be shown by that field.`;
+    if (!(isFieldKey(when.key) || isBuiltInKey(when.key)) || when.key === field.key) return `${name} can't be shown by that field.`;
     const values = [...new Set((Array.isArray(when.values) ? when.values : []).map(text).filter(Boolean))];
     if (values.length > MAX_SHOW_WHEN_VALUES) return `${name} is shown by too many answers.`;
     field.showWhen = { key: when.key, values };
@@ -275,7 +282,7 @@ export function shapeChange(before: readonly CategoryField[], after: readonly Ca
   return null;
 }
 
-const article = (type: FieldType) => (type === "text" ? "a text" : type === "number" ? "a number" : type === "date" ? "a date" : "a choice");
+const article = (type: FieldType) => (type === "text" ? "a text" : type === "number" ? "a number" : type === "date" ? "a date" : type === "country" ? "a country" : "a choice");
 
 /** What is stored may be older than these rules, so it is read forgivingly. */
 export function storedFields(raw: unknown): CategoryField[] {
@@ -328,6 +335,11 @@ function checkAnswer(field: CategoryField, value: string, today: string): { ok: 
     return { ok: true, value };
   }
   if (value.length > MAX_FIELD_LONG_VALUE) return no(`${name} is too long.`);
+  if (field.type === "country") {
+    // Every country is offered, which is more than a choice can list. Kept in capitals, however it was sent.
+    if (!isCountryCode(value)) return no(`${name} must be a two-letter country code.`);
+    return { ok: true, value: value.toUpperCase() };
+  }
   if (field.type === "number") {
     const number = Number(value);
     if (!Number.isFinite(number)) return no(`${name} must be a number.`);
@@ -392,11 +404,17 @@ function checkAnswer(field: CategoryField, value: string, today: string): { ok: 
  * A file's answers to its category's fields, as sent. Only the category's own
  * fields are kept, so changing a file's category drops the old answers.
  * `today` is the day the earliest and latest of a date field are counted from.
+ * `builtIns` is the form's own fields' answers as the record will be saved, by
+ * `built-in:<id>`, for the fields that wait on one of them. `asSaved` is the
+ * keys whose answers this save did not send: they are read as stored, so the
+ * fields waiting on them can be judged, and are neither asked for nor checked.
  */
 export function parseCustomValues(
   fields: readonly CategoryField[],
   raw: unknown,
   today: string = new Date().toISOString().slice(0, 10),
+  builtIns: Readonly<Record<string, string>> = {},
+  asSaved: ReadonlySet<string> = new Set(),
 ): { ok: true; values: Record<string, string> } | { ok: false; error: string } {
   const sent = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const values: Record<string, string> = {};
@@ -407,6 +425,8 @@ export function parseCustomValues(
   const read = (field: CategoryField, trail: readonly string[]): string | null => {
     if (done.has(field.key)) return null;
     done.add(field.key);
+    const builtIn = field.showWhen && Object.hasOwn(builtIns, field.showWhen.key) ? builtIns[field.showWhen.key] : undefined;
+    if (builtIn !== undefined && !builtInShows(builtIn, field.showWhen!.values)) return null;
     const other = field.showWhen ? byKey.get(field.showWhen.key) : undefined;
     if (other && !trail.includes(other.key)) {
       const refused = read(other, [...trail, field.key]);
@@ -415,6 +435,10 @@ export function parseCustomValues(
     }
     const answer = sent[field.key];
     const value = typeof answer === "number" ? String(answer) : field.lines ? lines(answer) : text(answer);
+    if (asSaved.has(field.key)) {
+      if (value) values[field.key] = value;
+      return null;
+    }
     if (!value) return field.required ? `"${field.label}" is required.` : null;
     const checked = checkAnswer(field, value, today);
     if (!checked.ok) return checked.error;
@@ -433,17 +457,36 @@ export function answerShows(field: CategoryField, answer: string | undefined, va
   if (!answer) return false;
   if (values.length === 0) return true;
   const given = field.type === "choice" && field.multiple ? answer.split(";").map((part) => part.trim()) : [answer];
+  // A country's code is kept in capitals, however the rule names it.
+  if (field.type === "country") return values.some((code) => code.toUpperCase() === answer);
   return given.some((part) => values.includes(part));
 }
 
+/** Whether one of a form's own fields shows the fields that wait on it: any answer when none is named, else exactly one of those named. */
+export function builtInShows(answer: string | undefined, values: readonly string[]): boolean {
+  const given = (answer ?? "").trim();
+  if (!given) return false;
+  return values.length === 0 || values.includes(given);
+}
+
 /**
- * Why a set's "show only when" rules can't be saved, or null: each names another field of the form (the set's own or
- * `others`, the organisation's under a team's), and none leads back to itself.
+ * Why a set's "show only when" rules can't be saved, or null: each names another field of the form (the set's own,
+ * `others`, the organisation's under a team's, or `builtIns`, the form's own fields' tokens), and none leads back to
+ * itself. A form's own field given as a token never waits on anything; a standard field that may is given among
+ * the fields, under its token (form-fields.ts, standardWaits), and is followed like any other.
  */
-export function showWhenRefusal(fields: readonly CategoryField[], others: readonly CategoryField[] = []): string | null {
+export function showWhenRefusal(
+  fields: readonly CategoryField[],
+  others: readonly CategoryField[] = [],
+  builtIns: readonly string[] = [],
+): string | null {
   const byKey = new Map([...others, ...fields].map((f) => [f.key, f]));
   for (const field of fields) {
     if (!field.showWhen) continue;
+    if (isBuiltInKey(field.showWhen.key) && !byKey.has(field.showWhen.key)) {
+      if (!builtIns.includes(field.showWhen.key)) return `"${field.label}" is shown by a field that isn't on the form.`;
+      continue;
+    }
     if (!byKey.has(field.showWhen.key)) return `"${field.label}" is shown by a field that isn't on the form.`;
     const seen = new Set([field.key]);
     for (let at = byKey.get(field.showWhen.key); at; at = at.showWhen ? byKey.get(at.showWhen.key) : undefined) {

@@ -9,7 +9,7 @@ import { allowedDocumentTypes } from "../_shared/document-categories.ts";
 import { parseOrganisationFields } from "../_shared/form-fields.ts";
 import { parseRetentionYears } from "../_shared/file-approval.ts";
 import { cleanTeamDetails } from "../_shared/team-rules.ts";
-import { GLOBAL_ONLY, type TeamContext } from "./context.ts";
+import { NOT_YOURS, SETTING, mayManage, type TeamContext } from "./context.ts";
 import { teamKeys } from "./form-fields.ts";
 
 // Document categories, and the types a file on one record may be.
@@ -84,8 +84,8 @@ export async function readDocumentTypes(ctx: TeamContext, url: URL): Promise<Res
 // Document categories: global admins keep the list. One that files use is
 // switched off rather than deleted, so no file loses its type.
 export const saveDocumentCategory = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, callerId, globalAdmin, payload, history } = ctx;
-  if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
+  const { request, serviceClient, callerId, payload, history } = ctx;
+  if (!(await mayManage(ctx, SETTING.lists, "write"))) return jsonResponse({ error: NOT_YOURS }, request, 403);
   const details = cleanTeamDetails(payload.name, "", "category");
   if ("error" in details) return jsonResponse({ error: details.error }, request, 400);
   const code = typeof payload.code === "string" ? payload.code.trim().toUpperCase() : "";
@@ -105,7 +105,7 @@ export const saveDocumentCategory = async (ctx: TeamContext): Promise<Response> 
     // A key a team has added to this category is theirs.
     const keys = await teamKeys(ctx, "category", categoryId);
     if (keys instanceof Response) return keys;
-    fields = parseOrganisationFields(payload.fields, keys);
+    fields = parseOrganisationFields(payload.fields, keys, "category");
     if (!fields.ok) return jsonResponse({ error: fields.error }, request, 400);
     // A saved field keeps its shape, so the answers already given still fit it.
     const { data: was, error: wasError } = await serviceClient.from("document_categories").select("fields").eq("id", categoryId).maybeSingle();
@@ -186,8 +186,8 @@ export const saveDocumentCategory = async (ctx: TeamContext): Promise<Response> 
 };
 
 export const deleteDocumentCategory = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, globalAdmin, payload, history } = ctx;
-  if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
+  const { request, serviceClient, payload, history } = ctx;
+  if (!(await mayManage(ctx, SETTING.lists, "delete"))) return jsonResponse({ error: NOT_YOURS }, request, 403);
   const categoryId = payload.categoryId;
   if (!isUuid(categoryId)) return jsonResponse({ error: "Invalid category id." }, request, 400);
   const { data: category, error: readErr } = await serviceClient.from("document_categories").select("name").eq("id", categoryId).maybeSingle();

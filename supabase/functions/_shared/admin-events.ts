@@ -2,6 +2,7 @@
 // per change in admin_events, which is never edited. Nothing reads it from the
 // app yet. Import-free apart from a type, so the tests run this file.
 import type { ServiceClient } from "./service-client.ts";
+import { detailText, writeAudit, type AuditEntry } from "./audit.ts";
 
 export const ADMIN_EVENTS = [
   // Who may see a client, engagement or folder (a file's are in its own history too).
@@ -61,6 +62,21 @@ export interface AdminEventInput {
   teamId?: string | null;
   /** Ids, names and old and new values. Never a secret. */
   detail?: Record<string, unknown> | null;
+  /** The caller wrote the audit log's line itself, before acting. */
+  audited?: boolean;
+}
+
+/** An admin history line as the audit log keeps it: named by the detail's `name`, the rest of the detail as text. */
+export function adminEntry(event: AdminEventInput): AuditEntry<AdminEvent> {
+  return {
+    actor: event.actor,
+    action: event.action,
+    kind: event.targetKind,
+    targetId: event.targetId ?? null,
+    targetName: typeof event.detail?.name === "string" ? event.detail.name : null,
+    detail: detailText(event.detail),
+    teamId: event.teamId ?? null,
+  };
 }
 
 /**
@@ -87,11 +103,13 @@ export function changedKeys(
  * a failure here is logged and never undoes it.
  */
 /** The line written when someone reaches the hourly ceiling on downloads. */
-export function downloadCeilingReached(serviceClient: Pick<ServiceClient, "from">, callerId: string, limit: number): () => Promise<void> {
+export function downloadCeilingReached(serviceClient: Pick<ServiceClient, "from" | "rpc">, callerId: string, limit: number): () => Promise<void> {
   return () => logAdminEvent(serviceClient, { actor: callerId, action: "download_ceiling_reached", targetKind: "person", targetId: callerId, detail: { limit, per: "hour" } });
 }
 
-export async function logAdminEvent(serviceClient: Pick<ServiceClient, "from">, event: AdminEventInput): Promise<void> {
+export async function logAdminEvent(serviceClient: Pick<ServiceClient, "from" | "rpc">, event: AdminEventInput): Promise<void> {
+  // The audit log gets the same line.
+  if (!event.audited) await writeAudit(serviceClient, adminEntry(event));
   try {
     const { error } = await serviceClient.from("admin_events").insert({
       actor: event.actor,

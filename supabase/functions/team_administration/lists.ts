@@ -3,7 +3,7 @@ import { isUniqueViolation, isUuid } from "../_shared/validation.ts";
 import { engagementsFor } from "../_shared/document-access-load.ts";
 import { selectAllRows } from "../_shared/paging.ts";
 import { cleanTeamDetails } from "../_shared/team-rules.ts";
-import { GLOBAL_ONLY, type TeamContext, theOrganisation } from "./context.ts";
+import { NOT_YOURS, SETTING, mayManage, type TeamContext, theOrganisation } from "./context.ts";
 
 // The list global admins keep: engagement types.
 
@@ -47,8 +47,8 @@ const typeDetails = (ctx: TeamContext) => {
 };
 
 export const createEngagementType = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, callerId, globalAdmin, history } = ctx;
-  if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
+  const { request, serviceClient, callerId, history } = ctx;
+  if (!(await mayManage(ctx, SETTING.lists, "write"))) return jsonResponse({ error: NOT_YOURS }, request, 403);
   const details = typeDetails(ctx);
   if ("error" in details) return jsonResponse({ error: details.error }, request, 400);
   const { data: org, error: orgErr } = await theOrganisation(serviceClient);
@@ -74,8 +74,8 @@ export const createEngagementType = async (ctx: TeamContext): Promise<Response> 
 };
 
 export const updateEngagementType = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, callerId, globalAdmin, payload, history } = ctx;
-  if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
+  const { request, serviceClient, callerId, payload, history } = ctx;
+  if (!(await mayManage(ctx, SETTING.lists, "write"))) return jsonResponse({ error: NOT_YOURS }, request, 403);
   const typeId = typeof payload.typeId === "string" ? payload.typeId : "";
   if (!isUuid(typeId)) return jsonResponse({ error: "A valid engagement type id is required." }, request, 400);
   const details = typeDetails(ctx);
@@ -106,8 +106,8 @@ export const updateEngagementType = async (ctx: TeamContext): Promise<Response> 
 // Deleting works only on an entry nothing uses: the database refuses the
 // rest, and those are switched off instead.
 const deleteListEntry = async (ctx: TeamContext, table: "engagement_types", id: unknown, noun: string): Promise<Response> => {
-  const { request, serviceClient, globalAdmin, history } = ctx;
-  if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
+  const { request, serviceClient, history } = ctx;
+  if (!(await mayManage(ctx, SETTING.lists, "delete"))) return jsonResponse({ error: NOT_YOURS }, request, 403);
   if (!isUuid(id)) return jsonResponse({ error: `A valid ${noun} id is required.` }, request, 400);
   const { data, error } = await serviceClient.from(table).delete().eq("id", id).select("id, name");
   if (error) {

@@ -9,7 +9,7 @@ import { readFormFields, saveFormFields } from "./form-fields.ts";
 import { createEngagementType, deleteEngagementType, readEngagementTypes, updateEngagementType } from "./lists.ts";
 import { readLocaleDrift, readModuleDrift, saveUploadChecks, updateOrganisation } from "./organisation.ts";
 import { createTeam, deleteTeam, readMembers, readOrganisationAndTeams, readPersonTeams, saveListColumns, saveMembers, saveTeamSettings, updatePersonTeams, updateTeam } from "./teams.ts";
-import { deleteFolderTemplate, readFolderTemplates, saveFolderTemplate } from "./templates.ts";
+import { applyTemplateEverywhere, deleteFolderTemplate, readFolderTemplates, saveFolderTemplate } from "./templates.ts";
 
 // Organisation and teams: the entry. It checks who is calling and hands the
 // request to the handler for its resource (a read) or its action (a change).
@@ -36,6 +36,7 @@ const READS: Record<string, (ctx: TeamContext, url: URL) => Promise<Response>> =
 const MUTATIONS: Record<string, (ctx: TeamContext) => Promise<Response>> = {
   save_folder_template: saveFolderTemplate,
   delete_folder_template: deleteFolderTemplate,
+  apply_template_everywhere: applyTemplateEverywhere,
   save_approver_group: saveApproverGroup,
   delete_approver_group: deleteApproverGroup,
   set_approval_rule: setApprovalRule,

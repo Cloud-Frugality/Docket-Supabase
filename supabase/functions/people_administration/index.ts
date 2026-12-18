@@ -9,7 +9,8 @@ import { callerLevel, LEVEL_OWN, requirePermission, type AccessAction } from "..
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { accountDetails, changesOthersDelegate, inviteRefusal, normalizePersonDetails, normalizeSigning, touchesSigning } from "../_shared/person-rules.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
-import { logAdminEvent } from "../_shared/admin-events.ts";
+import { adminEntry, logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
+import { audited } from "../_shared/audit-guard.ts";
 
 // People
 // A person and their login are one profiles row keyed by the auth user id,
@@ -384,27 +385,26 @@ Deno.serve((request) =>
       }
 
       // Roles and details in one transaction: both are saved, or neither.
-      const { data: saved, error } = await serviceClient.rpc("save_person", {
-        p_user: personId,
-        p_profile: update,
-        p_role_ids: roles ? roles.to : null,
-        p_actor: callerId,
-      });
-      if (error) {
-        if (isMissingReference(error)) return jsonResponse({ error: NO_SUCH_ROLE }, request, 400);
-        return internalError(request, error);
-      }
-      if (saved !== true) return jsonResponse({ error: NO_PERSON }, request, 404);
-      // The form sends the roles on every save; only a change is history.
-      if (roles && roles.from.join() !== roles.to.join()) {
-        await logAdminEvent(serviceClient, {
-          actor: callerId,
-          action: "person_roles_changed",
-          targetKind: "person",
-          targetId: personId,
-          detail: roles,
+      const save = async (): Promise<Response | null> => {
+        const { data: saved, error } = await serviceClient.rpc("save_person", {
+          p_user: personId,
+          p_profile: update,
+          p_role_ids: roles ? roles.to : null,
+          p_actor: callerId,
         });
-      }
+        if (error) {
+          if (isMissingReference(error)) return jsonResponse({ error: NO_SUCH_ROLE }, request, 400);
+          return internalError(request, error);
+        }
+        return saved === true ? null : jsonResponse({ error: NO_PERSON }, request, 404);
+      };
+      // The form sends the roles on every save; only a change is history, and it is in the audit log before it is made.
+      const event: AdminEventInput | null = roles && roles.from.join() !== roles.to.join()
+        ? { actor: callerId, action: "person_roles_changed", targetKind: "person", targetId: personId, detail: roles, audited: true }
+        : null;
+      const failed = event ? await audited(serviceClient, request, adminEntry(event), save) : await save();
+      if (failed) return failed;
+      if (event) await logAdminEvent(serviceClient, event);
       return jsonResponse({ message: "Person updated." }, request);
     }
 

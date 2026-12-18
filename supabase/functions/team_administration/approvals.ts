@@ -7,7 +7,7 @@ import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { idList } from "../_shared/list-links.ts";
 import { draftRuleRight, parseGroupName, RULE_SCOPES, type RuleScope } from "../_shared/file-approval.ts";
 import { canManageMembers } from "../_shared/team-rules.ts";
-import { roleInTeam, type TeamContext } from "./context.ts";
+import { SETTING, mayManage, roleInTeam, type TeamContext } from "./context.ts";
 
 // Approver groups and approval rules.
 
@@ -121,7 +121,7 @@ export async function readApproverGroups(ctx: TeamContext, url: URL): Promise<Re
         .sort((a, b) => a.name.localeCompare(b.name)),
       ruleCount: rules.data.filter((r) => r.group_id === g.id).length,
     })),
-    canEditOrganisation: globalAdmin,
+    canEditOrganisation: await mayManage(ctx, SETTING.groups, "write"),
     canEditTeam: !!teamId && canManageMembers(globalAdmin, role),
   }, request);
 }
@@ -168,18 +168,18 @@ export async function readApprovalRules(ctx: TeamContext, url: URL): Promise<Res
 
 // Approver groups: the organisation's are kept by global admins, a team's
 // by its team admins.
-const mayKeepGroups = async (ctx: TeamContext, teamId: string | null) =>
-  teamId === null ? ctx.globalAdmin : canManageMembers(ctx.globalAdmin, await roleInTeam(ctx.serviceClient, teamId, ctx.callerId));
+const mayKeepGroups = async (ctx: TeamContext, teamId: string | null, action: "write" | "delete") =>
+  teamId === null ? await mayManage(ctx, SETTING.groups, action) : canManageMembers(ctx.globalAdmin, await roleInTeam(ctx.serviceClient, teamId, ctx.callerId));
 const GROUPS_ONLY = (teamId: string | null) =>
   teamId === null
-    ? "Only a global admin can change the organisation's approver groups."
+    ? "Your access role doesn't let you change the organisation's approver groups."
     : "Only a team admin or a global admin can change this team's approver groups.";
 
 export const saveApproverGroup = async (ctx: TeamContext): Promise<Response> => {
   const { request, serviceClient, callerId, payload, history } = ctx;
   const teamId = payload.teamId === undefined || payload.teamId === null || payload.teamId === "" ? null : payload.teamId;
   if (teamId !== null && !isUuid(teamId)) return jsonResponse({ error: "A valid team id is required." }, request, 400);
-  if (!(await mayKeepGroups(ctx, teamId))) return jsonResponse({ error: GROUPS_ONLY(teamId) }, request, 403);
+  if (!(await mayKeepGroups(ctx, teamId, "write"))) return jsonResponse({ error: GROUPS_ONLY(teamId) }, request, 403);
   const groupId = payload.groupId === undefined || payload.groupId === null || payload.groupId === "" ? null : payload.groupId;
   if (groupId !== null && !isUuid(groupId)) return jsonResponse({ error: "Invalid group id." }, request, 400);
   const parsed = parseGroupName(payload.name);
@@ -224,7 +224,7 @@ export const deleteApproverGroup = async (ctx: TeamContext): Promise<Response> =
   if (readErr) return internalError(request, readErr, "approver group read");
   if (!group) return jsonResponse({ error: "Group not found." }, request, 404);
   const teamId = typeof group.team_id === "string" ? group.team_id : null;
-  if (!(await mayKeepGroups(ctx, teamId))) return jsonResponse({ error: GROUPS_ONLY(teamId) }, request, 403);
+  if (!(await mayKeepGroups(ctx, teamId, "delete"))) return jsonResponse({ error: GROUPS_ONLY(teamId) }, request, 403);
   const { error } = await serviceClient.from("approver_groups").delete().eq("id", groupId);
   if (error) return internalError(request, error, "approver group delete");
   await history({ action: "approver_group_deleted", targetKind: "approver_group", targetId: groupId, teamId, detail: { name: group.name } });

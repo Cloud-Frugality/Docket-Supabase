@@ -1,3 +1,4 @@
+import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { internalError, jsonResponse, readPayload } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
@@ -6,17 +7,20 @@ import {
   ACCESS_NO_DELETE_ENTITIES,
   ACCESS_NO_OWN_ENTITIES,
   ACCESS_READONLY_ENTITIES,
+  ACCESS_SETTINGS_ENTITIES,
 } from "../_shared/vocabularies.ts";
 import { MAX_NAME, isUuid, overMaxLength } from "../_shared/validation.ts";
 import { requirePermission } from "../_shared/permissions.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
-import { changedKeys, logAdminEvent } from "../_shared/admin-events.ts";
+import { adminEntry, changedKeys, logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
+import { audited } from "../_shared/audit-guard.ts";
 
 // The RBAC vocabulary lives in _shared/vocabularies.ts, kept in step with
 // the Windows app.
 const READONLY_ENTITIES = new Set<string>(ACCESS_READONLY_ENTITIES);
 const NO_OWN_ENTITIES = new Set<string>(ACCESS_NO_OWN_ENTITIES);
 const NO_DELETE_ENTITIES = new Set<string>(ACCESS_NO_DELETE_ENTITIES);
+const SETTINGS_ENTITIES = new Set<string>(ACCESS_SETTINGS_ENTITIES);
 
 /** Own (1) on an entity that can't scope becomes All (2): access is what was
  *  meant, and a stored 1 would look like a narrower grant no code honours. */
@@ -64,7 +68,7 @@ function normalizePermissions(raw: unknown): Array<{
     const readonly = READONLY_ENTITIES.has(entity);
     rows.push({
       entity,
-      read_level: scopeFor(entity, level(p.readLevel)),
+      read_level: SETTINGS_ENTITIES.has(entity) ? 0 : scopeFor(entity, level(p.readLevel)),
       write_level: readonly ? 0 : scopeFor(entity, level(p.writeLevel)),
       delete_level: readonly || NO_DELETE_ENTITIES.has(entity) ? 0 : scopeFor(entity, level(p.deleteLevel)),
     });
@@ -159,7 +163,9 @@ Deno.serve((request) =>
     if (!locale.clientsEnabled) merged.delete("Clients");
     if (!locale.engagementsEnabled) merged.delete("Engagements");
     const permissions = [...merged].map(([entity, levels]) => ({ entity, ...levels }));
-    return jsonResponse({ permissions }, request);
+    // Their own name too, for the profile in the app's title bar: not everyone may read the people list.
+    const displayName = (await buildDisplayNameMap(serviceClient, new Set([callerId]))).get(callerId) ?? null;
+    return jsonResponse({ permissions, displayName }, request);
   }
 
   // Everything else here is the roles themselves: reading them needs read on
@@ -245,27 +251,33 @@ Deno.serve((request) =>
 
     const enabled = payload.enabled !== false; // default enabled
     const permRows = normalizePermissions(payload.permissions);
-    // The role and its permissions in one transaction, so a role is never left granting nothing.
-    const { data: id, error } = await serviceClient.rpc("save_access_role", {
-      p_role_id: null,
-      p_name: name,
-      p_enabled: enabled,
-      p_rows: permRows,
-      p_actor: callerId,
-    });
-    if (error) {
-      if ((error as { code?: string }).code === "23505") {
-        return jsonResponse({ error: "A role with that name already exists." }, request, 409);
-      }
-      return internalError(request, error, "access role insert");
-    }
-    await logAdminEvent(serviceClient, {
+    const event: AdminEventInput = {
       actor: callerId,
       action: "role_created",
       targetKind: "role",
-      targetId: id,
       detail: { name, enabled, permissions: levelsByEntity(permRows) },
+      audited: true,
+    };
+    let id: string | null = null;
+    // What a role grants is in the audit log before it is saved (so without the id it is about to get).
+    const failed = await audited(serviceClient, request, adminEntry(event), async () => {
+      // The role and its permissions in one transaction, so a role is never left granting nothing.
+      const { data, error } = await serviceClient.rpc("save_access_role", {
+        p_role_id: null,
+        p_name: name,
+        p_enabled: enabled,
+        p_rows: permRows,
+        p_actor: callerId,
+      });
+      if ((error as { code?: string } | null)?.code === "23505") {
+        return jsonResponse({ error: "A role with that name already exists." }, request, 409);
+      }
+      if (error) return internalError(request, error, "access role insert");
+      id = data;
+      return null;
     });
+    if (failed) return failed;
+    await logAdminEvent(serviceClient, { ...event, targetId: id });
     return jsonResponse({ message: "Access role created.", id }, request);
   };
 
@@ -293,23 +305,7 @@ Deno.serve((request) =>
     if (losesAdministration && (await roleIsLastAdministration(serviceClient, id))) {
       return jsonResponse({ error: LAST_ADMIN_ROLE_ERROR }, request, 400);
     }
-    // The role and its whole matrix in one transaction: saved apart, a failure
-    // between them could leave the role granting nothing, locking out everyone who held it.
-    const { data: saved, error } = await serviceClient.rpc("save_access_role", {
-      p_role_id: id,
-      p_name: name,
-      p_enabled: enabled,
-      p_rows: permRows,
-      p_actor: callerId,
-    });
-    if (error) {
-      if ((error as { code?: string }).code === "23505") {
-        return jsonResponse({ error: "A role with that name already exists." }, request, 409);
-      }
-      return internalError(request, error, "access role update");
-    }
-    if (!saved) return jsonResponse({ error: NO_ROLE }, request, 404);
-    await logAdminEvent(serviceClient, {
+    const event: AdminEventInput = {
       actor: callerId,
       action: "role_updated",
       targetKind: "role",
@@ -320,7 +316,27 @@ Deno.serve((request) =>
         // Each entity whose levels changed, as read, write, delete (0 None, 1 Own, 2 All).
         permissions: changedKeys(levelsByEntity(before), levelsByEntity(permRows)),
       },
+      audited: true,
+    };
+    // What a role grants is in the audit log before it changes.
+    const failed = await audited(serviceClient, request, adminEntry(event), async () => {
+      // The role and its whole matrix in one transaction: saved apart, a failure
+      // between them could leave the role granting nothing, locking out everyone who held it.
+      const { data: saved, error } = await serviceClient.rpc("save_access_role", {
+        p_role_id: id,
+        p_name: name,
+        p_enabled: enabled,
+        p_rows: permRows,
+        p_actor: callerId,
+      });
+      if ((error as { code?: string } | null)?.code === "23505") {
+        return jsonResponse({ error: "A role with that name already exists." }, request, 409);
+      }
+      if (error) return internalError(request, error, "access role update");
+      return saved ? null : jsonResponse({ error: NO_ROLE }, request, 404);
     });
+    if (failed) return failed;
+    await logAdminEvent(serviceClient, event);
     return jsonResponse({ message: "Access role updated." }, request);
   };
 
@@ -329,7 +345,7 @@ Deno.serve((request) =>
     const id = typeof payload.id === "string" ? payload.id : "";
     if (!isUuid(id)) return jsonResponse({ error: "A valid role id is required." }, request, 400);
     const { data: existing, error: readErr } = await serviceClient
-      .from("access_roles").select("is_system").eq("id", id).maybeSingle();
+      .from("access_roles").select("is_system, name").eq("id", id).maybeSingle();
     if (readErr) return internalError(request, readErr, "access role read");
     if (!existing) return jsonResponse({ error: NO_ROLE }, request, 404);
     if (existing?.is_system) return jsonResponse({ error: "The built-in Administrator role can't be disabled." }, request, 400);
@@ -339,12 +355,24 @@ Deno.serve((request) =>
       return jsonResponse({ error: LAST_ADMIN_ROLE_ERROR }, request, 400);
     }
 
-    const { error } = await serviceClient
-      .from("access_roles")
-      .update({ enabled: enabling, updated_at: new Date().toISOString(), updated_by: callerId })
-      .eq("id", id);
-    if (error) return internalError(request, error, "access role set_enabled");
-    await logAdminEvent(serviceClient, { actor: callerId, action: enabling ? "role_enabled" : "role_disabled", targetKind: "role", targetId: id });
+    const event: AdminEventInput = {
+      actor: callerId,
+      action: enabling ? "role_enabled" : "role_disabled",
+      targetKind: "role",
+      targetId: id,
+      detail: { name: existing.name },
+      audited: true,
+    };
+    // Switching a role on or off is in the audit log before it happens.
+    const failed = await audited(serviceClient, request, adminEntry(event), async () => {
+      const { error } = await serviceClient
+        .from("access_roles")
+        .update({ enabled: enabling, updated_at: new Date().toISOString(), updated_by: callerId })
+        .eq("id", id);
+      return error ? internalError(request, error, "access role set_enabled") : null;
+    });
+    if (failed) return failed;
+    await logAdminEvent(serviceClient, event);
     return jsonResponse({ message: "Access role updated." }, request);
   };
 
@@ -363,16 +391,22 @@ Deno.serve((request) =>
       return jsonResponse({ error: LAST_ADMIN_ROLE_ERROR }, request, 400);
     }
 
-    // Assignments cascade away with the role.
-    const { error } = await serviceClient.from("access_roles").delete().eq("id", id);
-    if (error) return internalError(request, error, "access role delete");
-    await logAdminEvent(serviceClient, {
+    const event: AdminEventInput = {
       actor: callerId,
       action: "role_deleted",
       targetKind: "role",
       targetId: id,
       detail: { name: existing?.name ?? null, permissions: levelsByEntity(before) },
+      audited: true,
+    };
+    // A role's end is in the audit log before it goes.
+    const failed = await audited(serviceClient, request, adminEntry(event), async () => {
+      // Assignments cascade away with the role.
+      const { error } = await serviceClient.from("access_roles").delete().eq("id", id);
+      return error ? internalError(request, error, "access role delete") : null;
     });
+    if (failed) return failed;
+    await logAdminEvent(serviceClient, event);
     return jsonResponse({ message: "Access role deleted." }, request);
   };
 

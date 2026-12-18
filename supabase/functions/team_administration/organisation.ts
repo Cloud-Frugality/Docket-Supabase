@@ -7,15 +7,18 @@ import { parseBinDays, parseOpenedMonths } from "../_shared/document-rules.ts";
 import { parseUploadRules, uploadMimeTypes } from "../_shared/upload-rules.ts";
 import { parseChecksOff, UPLOAD_CHECKS } from "../_shared/file-inspection.ts";
 import { changedKeys } from "../_shared/admin-events.ts";
-import { GLOBAL_ONLY, type TeamContext, theOrganisation } from "./context.ts";
+import { ASSISTANT_SETTINGS, assistantSetting, type AssistantSetting } from "../_shared/assistants.ts";
+import { parseServices, storedServices } from "../_shared/assistant-services.ts";
+import { parseCompany, storedCompany } from "../_shared/company.ts";
+import { NOT_YOURS, SETTING, mayManage, type TeamContext, theOrganisation } from "./context.ts";
 
 // The organisation: its settings and its upload checks.
 
 // How many records turning the country lock on would move onto the default,
 // for the confirmation. Global admins only. An older app's currency is ignored.
 export async function readLocaleDrift(ctx: TeamContext, url: URL): Promise<Response> {
-  const { request, serviceClient, globalAdmin } = ctx;
-  if (!globalAdmin) return jsonResponse({ error: "Only a global admin can change the organisation." }, request, 403);
+  const { request, serviceClient } = ctx;
+  if (!(await mayManage(ctx, SETTING.organisation, "write"))) return jsonResponse({ error: NOT_YOURS }, request, 403);
   const country = (url.searchParams.get("country") ?? "").toUpperCase();
   if (!isCountryCode(country)) return jsonResponse({ error: "A valid country is required." }, request, 400);
   const { data, error } = await serviceClient.rpc("organisation_locale_drift", { p_country: country });
@@ -25,21 +28,31 @@ export async function readLocaleDrift(ctx: TeamContext, url: URL): Promise<Respo
 
 // What switching clients or engagements off would hide, for the confirmation.
 export async function readModuleDrift(ctx: TeamContext): Promise<Response> {
-  const { request, serviceClient, globalAdmin } = ctx;
-  if (!globalAdmin) return jsonResponse({ error: "Only a global admin can change the organisation." }, request, 403);
+  const { request, serviceClient } = ctx;
+  if (!(await mayManage(ctx, SETTING.organisation, "write"))) return jsonResponse({ error: NOT_YOURS }, request, 403);
   const { data, error } = await serviceClient.rpc("organisation_module_drift");
   if (error) return internalError(request, error, "module drift");
   return jsonResponse({ drift: data }, request);
 }
 
 export const updateOrganisation = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, callerId, globalAdmin, payload, history } = ctx;
-  if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
+  const { request, serviceClient, callerId, payload, history } = ctx;
+  // Assistants are their own grant; anything else sent, or a new name, is the organisation's. The name always
+  // comes, so it counts only when it changes.
+  const ASSISTANT_KEYS = ["name", "assistants", "assistantServices"];
+  const touchesAssistants = payload.assistants !== undefined || payload.assistantServices !== undefined;
+  const touchesOrganisation = Object.keys(payload).some((key) => !ASSISTANT_KEYS.includes(key));
+  if (touchesAssistants && !(await mayManage(ctx, SETTING.assistants, "write"))) {
+    return jsonResponse({ error: "You can't change the organisation's AI assistants." }, request, 403);
+  }
   const name = typeof payload.name === "string" ? payload.name.trim() : "";
   if (!name) return jsonResponse({ error: "An organisation name is required." }, request, 400);
   if (overMaxLength(name, MAX_NAME)) return jsonResponse({ error: `Name must be ${MAX_NAME} characters or fewer.` }, request, 400);
   const { data: org, error: orgErr } = await theOrganisation(serviceClient);
   if (orgErr) return internalError(request, orgErr, "organisation");
+  if ((touchesOrganisation || name !== org.name || !touchesAssistants) && !(await mayManage(ctx, SETTING.organisation, "write"))) {
+    return jsonResponse({ error: NOT_YOURS }, request, 403);
+  }
   // The default country and its lock, when sent. Turning the lock on moves the
   // records that differ onto the default in the same transaction
   // (save_organisation_locale).
@@ -60,6 +73,19 @@ export const updateOrganisation = async (ctx: TeamContext): Promise<Response> =>
   const foldersDeletedWithFiles = typeof payload.foldersDeletedWithFiles === "boolean"
     ? payload.foldersDeletedWithFiles
     : org.folders_deleted_with_files === true;
+  // Off: every board read and change is refused. The boards stay as they are.
+  const boardsEnabled = typeof payload.boardsEnabled === "boolean" ? payload.boardsEnabled : org.boards_enabled !== false;
+  // Whether assistants such as Claude may act for people, and what each service may do: each kept unless sent.
+  // An older app's assistantAbilities is ignored: what is allowed is now per service.
+  if (payload.assistants !== undefined && !(ASSISTANT_SETTINGS as readonly unknown[]).includes(payload.assistants)) {
+    return jsonResponse({ error: "assistants must be off or on." }, request, 400);
+  }
+  const assistants = payload.assistants === undefined ? assistantSetting(org.assistants) : payload.assistants as AssistantSetting;
+  const services = payload.assistantServices === undefined ? { ok: true as const, services: storedServices(org.assistant_services) } : parseServices(payload.assistantServices);
+  if (!services.ok) return jsonResponse({ error: services.error }, request, 400);
+  // Its own company details, kept unless sent.
+  const company = payload.company === undefined ? { ok: true as const, company: storedCompany(org.company) } : parseCompany(payload.company);
+  if (!company.ok) return jsonResponse({ error: company.error }, request, 400);
   // Kept unless sent; null switches the automatic delete off.
   const binDays = payload.binRetentionDays === undefined
     ? { ok: true as const, days: typeof org.bin_retention_days === "number" ? org.bin_retention_days : null }
@@ -102,6 +128,10 @@ export const updateOrganisation = async (ctx: TeamContext): Promise<Response> =>
     folders_enabled: foldersEnabled,
     allow_self_approval: allowSelfApproval,
     folders_deleted_with_files: foldersDeletedWithFiles,
+    boards_enabled: boardsEnabled,
+    assistants,
+    assistant_services: services.services,
+    company: company.company,
     bin_retention_days: binDays.days,
     opened_events_keep_months: openedMonths.months,
   };
@@ -132,8 +162,8 @@ export const updateOrganisation = async (ctx: TeamContext): Promise<Response> =>
 
 // POST { off }: which of the checks on an uploaded file are switched off. The whole list, each time.
 export const saveUploadChecks = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, callerId, globalAdmin, payload, history } = ctx;
-  if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
+  const { request, serviceClient, callerId, payload, history } = ctx;
+  if (!(await mayManage(ctx, SETTING.organisation, "write"))) return jsonResponse({ error: NOT_YOURS }, request, 403);
   const off = parseChecksOff(payload.off);
   if (!off || !Array.isArray(payload.off) || off.length !== new Set(payload.off).size) {
     return jsonResponse({ error: `The checks switched off must be a list of: ${UPLOAD_CHECKS.join(", ")}.` }, request, 400);

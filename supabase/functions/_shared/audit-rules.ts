@@ -1,0 +1,245 @@
+// Reading the audit log: who may read which lines, what a search may ask for, and the CSV an export gives.
+// No database here, so the tests run this file.
+import { isIsoDateString, isUuid } from "./validation.ts";
+
+type Raw = Record<string, unknown>;
+type Refused = { ok: false; error: string };
+const no = (error: string): Refused => ({ ok: false, error });
+
+// ---------------------------------------------------------------- who may read what
+
+/** Whose lines a read asks for: every line, one team's, or one engagement's. */
+export type AuditScope = { kind: "all" } | { kind: "team"; id: string } | { kind: "project"; id: string };
+
+/** The caller, as the audit log sees them. Being a global admin is not in here: it opens nothing. */
+export interface AuditReader {
+  auditor: boolean;
+  /** The teams they are team admin of. */
+  adminTeamIds: readonly string[];
+  /** The engagements they are an owner of. */
+  ownedEngagementIds: readonly string[];
+}
+
+export const AUDITORS_ONLY = "Only an auditor can read the whole audit log.";
+export const TEAM_LOG_REFUSAL = "Only the team's admins or an auditor can read this team's audit log.";
+export const PROJECT_LOG_REFUSAL = "Only the engagement's owners, its team's admins or an auditor can read this engagement's audit log.";
+
+/** The scope as sent (`scope` and, for a team or an engagement, its `id`), or why not. */
+export function parseScope(scope: unknown, id: unknown): { ok: true; scope: AuditScope } | Refused {
+  if (scope === "all") return { ok: true, scope: { kind: "all" } };
+  if (scope !== "team" && scope !== "project") return no("scope must be all, team or project.");
+  if (!isUuid(id)) return no(scope === "team" ? "A valid team id is required." : "A valid engagement id is required.");
+  return { ok: true, scope: { kind: scope, id: id.trim().toLowerCase() } };
+}
+
+/**
+ * Why the caller may not read a scope, or null. An auditor reads everything. A team's lines are for its
+ * admins; an engagement's for its owners and its team's admins (`engagementTeamId`, null when the engagement
+ * has gone). A global admin who is none of these reads none of them.
+ */
+export function scopeRefusal(scope: AuditScope, reader: AuditReader, engagementTeamId: string | null): string | null {
+  if (reader.auditor) return null;
+  if (scope.kind === "all") return AUDITORS_ONLY;
+  if (scope.kind === "team") return reader.adminTeamIds.includes(scope.id) ? null : TEAM_LOG_REFUSAL;
+  const allowed = reader.ownedEngagementIds.includes(scope.id) || (engagementTeamId !== null && reader.adminTeamIds.includes(engagementTeamId));
+  return allowed ? null : PROJECT_LOG_REFUSAL;
+}
+
+/** What one item's own history can be read for. */
+export const HISTORY_KINDS = ["file", "card", "client", "engagement"] as const;
+export const CLIENT_HISTORY_REFUSAL = "Only the client's team admins or an auditor can read this client's history.";
+
+/**
+ * Why the caller may not read a client's or an engagement's own history, or null. It is part of that team's or
+ * that engagement's log, so it goes by the same rule (`teamId` is the record's team, null when it has gone).
+ * A file's or a card's goes by whether the caller can see it, which the function checks.
+ */
+export function recordHistoryRefusal(kind: "client" | "engagement", id: string, reader: AuditReader, teamId: string | null): string | null {
+  if (kind === "engagement") return scopeRefusal({ kind: "project", id }, reader, teamId);
+  if (reader.auditor) return null;
+  return teamId !== null && reader.adminTeamIds.includes(teamId) ? null : CLIENT_HISTORY_REFUSAL;
+}
+
+// ---------------------------------------------------------------- what a search asks for
+
+export interface AuditFilters {
+  /** Whole days, as 2026-01-31; either end may be open. */
+  from: string | null;
+  to: string | null;
+  actorIds: string[] | null;
+  actions: string[] | null;
+  kinds: string[] | null;
+  search: string | null;
+}
+
+export const MAX_FILTER_VALUES = 100;
+export const MAX_AUDIT_SEARCH = 200;
+export const DEFAULT_AUDIT_PAGE = 100;
+export const MAX_AUDIT_PAGE = 200;
+/** The most lines one item's own history gives. */
+export const MAX_ITEM_ENTRIES = 500;
+/** The most lines an export holds. */
+export const MAX_EXPORT_ROWS = 20_000;
+/** The most people the filter offers. */
+export const MAX_AUDIT_PEOPLE = 1000;
+
+const NAME = /^[a-z][a-z0-9_]{0,59}$/;
+
+/** A list as sent: one string with commas, or a list of strings. Null when nothing is asked for; false when it is not a list. */
+function listOf(raw: unknown): string[] | null | false {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const items = typeof raw === "string" ? raw.split(",") : Array.isArray(raw) ? raw : false;
+  if (items === false || items.some((item) => typeof item !== "string")) return false;
+  const values = [...new Set((items as string[]).map((item) => item.trim()).filter(Boolean))];
+  return values.length ? values : null;
+}
+
+/** A search's filters as sent (`from`, `to`, `actorIds`, `actions`, `kinds`, `search`), or why not. */
+export function parseAuditFilters(raw: Raw): { ok: true; filters: AuditFilters } | Refused {
+  const day = (key: string): string | null | false => {
+    const value = raw[key];
+    if (value === undefined || value === null || value === "") return null;
+    return isIsoDateString(value) ? value.trim() : false;
+  };
+  const from = day("from");
+  const to = day("to");
+  if (from === false || to === false) return no("from and to must be days, as 2026-01-31.");
+  if (from && to && from > to) return no("from must not be after to.");
+
+  const actorIds = listOf(raw.actorIds);
+  if (actorIds === false || (actorIds ?? []).some((id) => !isUuid(id))) return no("actorIds must be a list of people.");
+  const actions = listOf(raw.actions);
+  if (actions === false || (actions ?? []).some((name) => !NAME.test(name))) return no("actions must be a list of action names.");
+  const kinds = listOf(raw.kinds);
+  if (kinds === false || (kinds ?? []).some((name) => !NAME.test(name))) return no("kinds must be a list of kinds.");
+  if ([actorIds, actions, kinds].some((list) => (list ?? []).length > MAX_FILTER_VALUES)) {
+    return no(`Choose ${MAX_FILTER_VALUES} or fewer of each filter.`);
+  }
+
+  if (raw.search !== undefined && raw.search !== null && typeof raw.search !== "string") return no("search must be text.");
+  const search = typeof raw.search === "string" ? raw.search.trim() : "";
+  if (search.length > MAX_AUDIT_SEARCH) return no(`search must be ${MAX_AUDIT_SEARCH} characters or fewer.`);
+
+  return { ok: true, filters: { from, to, actorIds: actorIds?.map((id) => id.toLowerCase()) ?? null, actions, kinds, search: search || null } };
+}
+
+/** How many lines a page holds: 100 unless asked, 200 at most. */
+export function parseLimit(raw: unknown): number {
+  const asked = Number.parseInt(String(raw ?? ""), 10);
+  return Number.isInteger(asked) && asked >= 1 ? Math.min(asked, MAX_AUDIT_PAGE) : DEFAULT_AUDIT_PAGE;
+}
+
+/** Where the next page starts: the last line of this one, by its time and id. */
+export interface AuditCursor {
+  at: string;
+  id: number;
+}
+
+/** A page's last line as the cursor the app sends back for the next. */
+export function cursorOf(line: Raw): string {
+  // Z, not +00:00: a plus in a query string is too easily read as a space.
+  return `${String(line.at).replace("+00:00", "Z")}~${line.id}`;
+}
+
+/** The cursor as sent: null when there is none, false when it is not one of ours. */
+export function parseCursor(raw: unknown): AuditCursor | null | false {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const match = typeof raw === "string" ? /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))~(\d{1,18})$/.exec(raw.trim()) : null;
+  return match ? { at: match[1], id: Number(match[2]) } : false;
+}
+
+/** What was searched for, for the line that says the log was read or exported. */
+export function searchText(scope: string, filters: AuditFilters): string {
+  const parts = [
+    scope,
+    filters.from ? `From ${filters.from}` : "",
+    filters.to ? `To ${filters.to}` : "",
+    filters.actorIds ? `People: ${filters.actorIds.length}` : "",
+    filters.actions ? `Actions: ${filters.actions.join(", ")}` : "",
+    filters.kinds ? `Kinds: ${filters.kinds.join(", ")}` : "",
+    filters.search ? `Search: "${filters.search}"` : "",
+  ];
+  return parts.filter(Boolean).join(". ");
+}
+
+// ---------------------------------------------------------------- a line as the app is sent it
+
+/** The names of the places lines name, by id, looked up when the log is read. One that has gone has no name. */
+export interface PlaceNames {
+  teams: ReadonlyMap<string, string>;
+  clients: ReadonlyMap<string, string>;
+  engagements: ReadonlyMap<string, string>;
+  boards: ReadonlyMap<string, string>;
+}
+
+const idOf = (value: unknown) => (typeof value === "string" ? value : null);
+const nameIn = (names: ReadonlyMap<string, string>, id: string | null) => (id ? (names.get(id) ?? null) : null);
+
+/** An audit_log row as the app is sent it. */
+export function entryOf(row: Raw, names: PlaceNames) {
+  const [teamId, clientId, engagementId, boardId] = [idOf(row.team_id), idOf(row.client_id), idOf(row.engagement_id), idOf(row.board_id)];
+  return {
+    id: Number(row.id),
+    atUtc: String(row.at),
+    // Null is one of the nightly jobs, which nobody did.
+    actorId: idOf(row.actor),
+    actorName: typeof row.actor_name === "string" ? row.actor_name : null,
+    action: String(row.action),
+    targetKind: String(row.target_kind),
+    targetId: idOf(row.target_id),
+    targetName: String(row.target_name ?? ""),
+    teamId,
+    teamName: nameIn(names.teams, teamId),
+    clientId,
+    clientName: nameIn(names.clients, clientId),
+    engagementId,
+    engagementName: nameIn(names.engagements, engagementId),
+    boardId,
+    boardName: nameIn(names.boards, boardId),
+    detail: typeof row.detail === "string" ? row.detail : null,
+    imported: row.imported === true,
+  };
+}
+export type AuditLine = ReturnType<typeof entryOf>;
+
+// ---------------------------------------------------------------- the export
+
+export const CSV_HEADER = ["When (UTC)", "Who", "Action", "Kind", "Item", "Team", "Client", "Project", "Board", "Detail"] as const;
+
+/**
+ * One cell of the CSV. A spreadsheet runs a cell that starts with =, +, - or @ as a formula (a tab or a
+ * return before it too), so those get an apostrophe in front; commas, quotes and line breaks are quoted.
+ */
+export function csvCell(value: string): string {
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+/** An action or kind as a person reads it: "card_moved" is "Card moved". */
+export function plainName(name: string): string {
+  const words = name.replace(/_/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** A line's time for the CSV: 2026-12-12 14:03:22, in UTC. */
+export function csvWhen(atUtc: string): string {
+  const at = new Date(atUtc);
+  return Number.isNaN(at.getTime()) ? atUtc : at.toISOString().slice(0, 19).replace("T", " ");
+}
+
+/** The whole CSV: the header, then a row a line, newest first as they were read. */
+export function csvOf(lines: readonly AuditLine[]): string {
+  const rows = lines.map((line) => [
+    csvWhen(line.atUtc),
+    line.actorName ?? (line.actorId ? "Unknown" : "Docket (automatic)"),
+    plainName(line.action),
+    plainName(line.targetKind),
+    line.targetName,
+    line.teamName ?? "",
+    line.clientName ?? "",
+    line.engagementName ?? "",
+    line.boardName ?? "",
+    line.detail ?? "",
+  ]);
+  return [[...CSV_HEADER], ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}

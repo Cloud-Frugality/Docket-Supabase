@@ -8,8 +8,9 @@ import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { inspectionRefusal } from "../_shared/document-rules.ts";
 import { accessSummary, LOCKED_SHARE, mayManageAccess, mayRemoveShare, ownWriteRefusal, parseAccessPeople, parseAccessTarget, parseShareExpiry, pathInReach, placeRefusal, type AccessTarget } from "../_shared/document-access.ts";
 import { fileCanEdit, loadReach, placeFor, registerFor } from "../_shared/document-access-load.ts";
-import { logDocumentEvent } from "../_shared/document-events-log.ts";
-import { logAdminEvent } from "../_shared/admin-events.ts";
+import { fileEntry, logDocumentEvent } from "../_shared/document-events-log.ts";
+import { adminEntry, logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
+import { audited } from "../_shared/audit-guard.ts";
 import { ENTITY, REGISTER_COLUMNS, type MutationContext, type Row } from "../_shared/document-actions.ts";
 import { type Reader } from "./reading.ts";
 
@@ -33,6 +34,8 @@ interface AccessItem {
   canEdit: boolean;
   /** For a file, its latest version, which its history is written against. */
   file: Row | null;
+  /** A client's, engagement's or folder's name, for the audit log. */
+  name: string;
 }
 
 /** The item, if the caller sees it, or the response that refuses it. */
@@ -72,14 +75,15 @@ async function accessItem(
         uploadedByCaller: latest.file_uploaded_by === callerId && latest.access_by_admin !== true,
         canEdit,
         file: latest,
+        name: String(latest.file_name ?? ""),
       };
     }
     const place = await placeFor(serviceClient, callerId, target.kind, target.id);
     const refused = placeRefusal(place, "read", target.kind);
     if (refused || !place) return jsonResponse({ error: refused?.error ?? "Not found." }, request, refused?.status ?? 404);
-    const { data, error } = await serviceClient.from(ITEM_TABLE[target.kind]).select("restricted").eq("id", target.id).maybeSingle();
+    const { data, error } = await serviceClient.from(ITEM_TABLE[target.kind]).select("restricted, name").eq("id", target.id).maybeSingle();
     if (error) throw error;
-    return { target, teamId: place.teamId, restricted: data?.restricted === true, locked: place.locked, uploadedByCaller: false, canEdit: place.canEdit, file: null };
+    return { target, teamId: place.teamId, restricted: data?.restricted === true, locked: place.locked, uploadedByCaller: false, canEdit: place.canEdit, file: null, name: String(data?.name ?? "") };
   } catch (error) {
     return internalError(request, error, "read item");
   }
@@ -208,27 +212,32 @@ export async function handleSetAccess(ctx: MutationContext): Promise<Response> {
     if (error) return internalError(request, error, "read people");
     if ((data ?? []).length !== ids.length) return jsonResponse({ error: "Everyone added must be an active person." }, request, 400);
   }
-  const { error } = await serviceClient.rpc("replace_document_access", {
-    p_kind: target.kind,
-    p_id: target.id,
-    p_record: target.record,
-    p_restricted: payload.restricted,
-    p_people: ids,
-    p_can_edit: people.map((p) => p.canEdit),
-    p_by_admin: byAdmin,
-  });
-  if (error) return internalError(request, error, "save access");
-  if (item.file) await logDocumentEvent(serviceClient, item.file, "access_changed", callerId, accessSummary(payload.restricted, ids.length));
-  else {
-    await logAdminEvent(serviceClient, {
-      actor: callerId,
-      action: "access_set",
-      targetKind: target.kind,
-      targetId: target.id,
-      teamId: item.teamId,
-      detail: { restricted: payload.restricted, people },
+  const summary = accessSummary(payload.restricted, ids.length);
+  const event: AdminEventInput = {
+    actor: callerId,
+    action: "access_set",
+    targetKind: target.kind,
+    targetId: target.id,
+    teamId: item.teamId,
+    detail: { name: item.name, restricted: payload.restricted, people },
+    audited: true,
+  };
+  // Who may see something is in the audit log before it changes.
+  const failed = await audited(serviceClient, request, item.file ? fileEntry(item.file, "access_changed", callerId, summary) : adminEntry(event), async () => {
+    const { error } = await serviceClient.rpc("replace_document_access", {
+      p_kind: target.kind,
+      p_id: target.id,
+      p_record: target.record,
+      p_restricted: payload.restricted,
+      p_people: ids,
+      p_can_edit: people.map((p) => p.canEdit),
+      p_by_admin: byAdmin,
     });
-  }
+    return error ? internalError(request, error, "save access") : null;
+  });
+  if (failed) return failed;
+  if (item.file) await logDocumentEvent(serviceClient, item.file, "access_changed", callerId, summary, true);
+  else await logAdminEvent(serviceClient, event);
   return jsonResponse({ message: "Access saved." }, request);
 }
 
@@ -272,30 +281,36 @@ export async function handleAddShare(ctx: MutationContext): Promise<Response> {
   if (!who.data) return jsonResponse({ error: personId ? "Share with an active person." : "That team does not exist." }, request, 400);
 
   const column = ITEM_COLUMN[target.kind];
-  // One share an item and recipient (document_shares_one_each), so two shares
-  // sent at once end as one row, and a second share changes the end date.
-  const { data: saved, error } = await serviceClient.from("document_shares")
-    .upsert(
-      { ...SHARE_ITEM_NONE, [column]: target.id, profile_id: personId, team_id: teamId, expires_at: expiry.expiresAt, shared_by: callerId },
-      { onConflict: "client_id,engagement_id,folder_id,family_id,profile_id,team_id" },
-    )
-    .select("id").single();
-  if (error || !saved) return internalError(request, error, "save share");
-  if (item.file) {
-    const name = personId ? ((await buildDisplayNameMap(serviceClient, new Set([personId]))).get(personId) ?? "Unknown") : String(who.data.name);
-    await logDocumentEvent(serviceClient, item.file, "access_changed", callerId,
-      `Shared with ${name}${expiry.expiresAt ? ` until ${expiry.expiresAt.slice(0, 10)}` : ""}`);
-  } else {
-    await logAdminEvent(serviceClient, {
-      actor: callerId,
-      action: "share_added",
-      targetKind: target.kind,
-      targetId: target.id,
-      teamId: item.teamId,
-      detail: { personId, sharedWithTeamId: teamId, expiresAt: expiry.expiresAt },
-    });
-  }
-  return jsonResponse({ message: "Shared.", shareId: saved.id }, request);
+  const sharedWith = personId ? ((await buildDisplayNameMap(serviceClient, new Set([personId]))).get(personId) ?? "Unknown") : String(who.data.name);
+  const summary = `Shared with ${sharedWith}${expiry.expiresAt ? ` until ${expiry.expiresAt.slice(0, 10)}` : ""}`;
+  const event: AdminEventInput = {
+    actor: callerId,
+    action: "share_added",
+    targetKind: target.kind,
+    targetId: target.id,
+    teamId: item.teamId,
+    detail: { name: item.name, sharedWith, personId, sharedWithTeamId: teamId, expiresAt: expiry.expiresAt },
+    audited: true,
+  };
+  let shareId: unknown = null;
+  // A share is in the audit log before it is given.
+  const failed = await audited(serviceClient, request, item.file ? fileEntry(item.file, "access_changed", callerId, summary) : adminEntry(event), async () => {
+    // One share an item and recipient (document_shares_one_each), so two shares
+    // sent at once end as one row, and a second share changes the end date.
+    const { data: saved, error } = await serviceClient.from("document_shares")
+      .upsert(
+        { ...SHARE_ITEM_NONE, [column]: target.id, profile_id: personId, team_id: teamId, expires_at: expiry.expiresAt, shared_by: callerId },
+        { onConflict: "client_id,engagement_id,folder_id,family_id,profile_id,team_id" },
+      )
+      .select("id").single();
+    if (error || !saved) return internalError(request, error, "save share");
+    shareId = saved.id;
+    return null;
+  });
+  if (failed) return failed;
+  if (item.file) await logDocumentEvent(serviceClient, item.file, "access_changed", callerId, summary, true);
+  else await logAdminEvent(serviceClient, event);
+  return jsonResponse({ message: "Shared.", shareId }, request);
 }
 
 /** POST { shareId }: take a share back. For whoever gave it, the item's team admins and global admins. */
@@ -310,6 +325,7 @@ export async function handleRemoveShare(ctx: MutationContext): Promise<Response>
   // The item's team, and for a file a version to write its history against.
   let teamId: string | null = null;
   let file: Row | null = null;
+  let placeName = "";
   const kind = share.client_id ? "client" : share.engagement_id ? "engagement" : "folder";
   const placeId = String(share.client_id ?? share.engagement_id ?? share.folder_id);
   if (typeof share.family_id === "string") {
@@ -321,6 +337,8 @@ export async function handleRemoveShare(ctx: MutationContext): Promise<Response>
   } else {
     const place = await placeFor(serviceClient, callerId, kind, placeId);
     teamId = place?.teamId ?? null;
+    const { data: named } = await serviceClient.from(ITEM_TABLE[kind]).select("name").eq("id", placeId).maybeSingle();
+    placeName = String(named?.name ?? "");
   }
   const allowed = mayRemoveShare({
     callerId,
@@ -330,18 +348,24 @@ export async function handleRemoveShare(ctx: MutationContext): Promise<Response>
     teamId,
   });
   if (!allowed) return jsonResponse({ error: "Only the person who shared it, the team's admins or a global admin can take a share back." }, request, 403);
-  const { error: deleteError } = await serviceClient.from("document_shares").delete().eq("id", share.id);
-  if (deleteError) return internalError(request, deleteError, "remove share");
-  if (file) await logDocumentEvent(serviceClient, file, "access_changed", callerId, "A share was taken back");
-  else if (typeof share.family_id !== "string") {
-    await logAdminEvent(serviceClient, {
-      actor: callerId,
-      action: "share_removed",
-      targetKind: kind,
-      targetId: placeId,
-      teamId,
-      detail: { personId: share.profile_id ?? null, sharedWithTeamId: share.team_id ?? null, expiresAt: share.expires_at ?? null },
-    });
-  }
+  const onFile = typeof share.family_id === "string";
+  const event: AdminEventInput = {
+    actor: callerId,
+    action: "share_removed",
+    // A share on a file whose versions have all gone is named by the file alone.
+    targetKind: onFile ? "file" : kind,
+    targetId: onFile ? String(share.family_id) : placeId,
+    teamId,
+    detail: { name: placeName, personId: share.profile_id ?? null, sharedWithTeamId: share.team_id ?? null, expiresAt: share.expires_at ?? null },
+    audited: true,
+  };
+  // A share taken back is in the audit log before it goes.
+  const failed = await audited(serviceClient, request, file ? fileEntry(file, "access_changed", callerId, "A share was taken back") : adminEntry(event), async () => {
+    const { error: deleteError } = await serviceClient.from("document_shares").delete().eq("id", share.id);
+    return deleteError ? internalError(request, deleteError, "remove share") : null;
+  });
+  if (failed) return failed;
+  if (file) await logDocumentEvent(serviceClient, file, "access_changed", callerId, "A share was taken back", true);
+  else if (!onFile) await logAdminEvent(serviceClient, event);
   return jsonResponse({ message: "Share removed." }, request);
 }

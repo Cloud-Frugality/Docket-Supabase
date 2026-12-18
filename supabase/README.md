@@ -13,7 +13,12 @@ Each function is one domain. `GET` routes on a `?action=` query param (none = th
 | `client_administration` | Clients and their files |
 | `engagement_administration` | Engagements, their administrators and their files |
 | `document_administration` | The Documents page: every engagement and client file |
+| `board_administration` | Boards: columns (each with the least and most time a card should stay in it), cards (each with a status, a priority, its people, each with a role, a checklist whose items can be for someone and due on a day, and comments that can be edited, resolved, replied to and mention people, read 30 threads at a time and marked as read; a number on its board, an ID of its own (`C-` and eight characters, as a board has `B-`), a revision a save can be made against, and an archive; one can be copied, or moved to another board of its team, and only a board's managers delete one), a card limit that can hold, labels, fields (each with the columns it shows in, is required in and can't be left without), who may see, comment on or change each (never someone who can't see the client or engagement it belongs to), archived boards, a search of cards (by words, number or ID), templates, the files on a card, and what is new for the caller (`card_news`, which the app polls for its notifications). Finished cards are archived by the hourly `board-archive-done` job, in the database |
+| `audit_administration` | The audit log: reading it by team, engagement, file or card, the export, and who the auditors are |
 | `bug_administration` | In-app defect log and crash reports |
+| `connection_administration` | The assistants (Claude, Copilot and the like) a person has connected: reading, approving and denying a sign-in request, and disconnecting |
+| `oauth_consent` | Where Supabase Auth's OAuth server sends the browser to ask the person: it redirects to `docket://consent` for the Windows app. Deployed with `--no-verify-jwt` |
+| `mcp` | Docket's MCP server for assistants, on an OAuth token bound to an approval made in Docket. Offers the tools of the abilities the organisation ticks (`assistant_abilities`) while `assistants` is on; runs the Documents, Clients, Engagements and Boards handlers as the person. Deployed with `--no-verify-jwt` |
 | `bin_sweep` | The nightly clean-up. Called by the database only |
 | `job_worker` | Works off background jobs. Called by the database only |
 

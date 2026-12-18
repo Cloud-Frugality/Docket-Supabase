@@ -3,15 +3,17 @@
 import { internalError, jsonResponse } from "../_shared/http.ts";
 import { callerLevel, LEVEL_ALL } from "../_shared/permissions.ts";
 import { isUuid } from "../_shared/validation.ts";
-import { folderDeleteRefusal, folderFilesRefusal, folderMoveRefusal, parseFolderName } from "../_shared/document-folders.ts";
+import { folderDeleteRefusal, folderFilesMoveRefusal, folderFilesRefusal, folderMoveRefusal, parseFolderName } from "../_shared/document-folders.ts";
 import { addTemplateFolders } from "../_shared/folder-template-apply.ts";
 import { checkFormAnswers } from "../_shared/form-field-sets.ts";
+import { standardFromRow, standardToRow } from "../_shared/form-fields.ts";
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
 import { checkOutRefusal, liveCheckout } from "../_shared/document-checkout.ts";
 import { clashOf, handleRemovalCheck } from "../_shared/document-handlers.ts";
 import { logDocumentEvent } from "../_shared/document-events-log.ts";
-import { ENTITY, folderOwner, foldersOffRefusal, isRegister, namedFolder, namedPlace, onRecord, type MutationContext, type Row } from "../_shared/document-actions.ts";
+import { audited } from "../_shared/audit-guard.ts";
+import { ENTITY, fileableTarget, folderOwner, foldersOffRefusal, handleMoveDocument, isRegister, namedFolder, namedPlace, onRecord, REGISTER, type MutationContext, type Row } from "../_shared/document-actions.ts";
 
 /** Folders are kept by whoever may change every document. Null to proceed. */
 async function folderKeeperRefusal(ctx: MutationContext): Promise<Response | null> {
@@ -23,9 +25,9 @@ const SAME_NAME = "A folder of that name is already here.";
 
 const isDuplicate = (error: unknown) => (error as { code?: string } | null)?.code === "23505";
 
-/** POST { record, recordId, parentId?, name, custom? }: a new folder on a
- *  client or an engagement, or inside one of its folders. `custom` answers
- *  the folder form's fields. */
+/** POST { record, recordId, parentId?, name, standard?, custom? }: a new folder
+ *  on a client or an engagement, or inside one of its folders. `standard`
+ *  answers the standard fields on the folder form and `custom` its extra ones. */
 export async function handleCreateFolder(ctx: MutationContext): Promise<Response> {
   const { serviceClient, callerId, request, payload } = ctx;
   const refused = (await foldersOffRefusal(ctx)) ?? (await folderKeeperRefusal(ctx));
@@ -54,7 +56,7 @@ export async function handleCreateFolder(ctx: MutationContext): Promise<Response
   // Checked even when nothing is sent, since a field may be required.
   let answers;
   try {
-    answers = await checkFormAnswers(serviceClient, "folder", teamId, payload.custom ?? {});
+    answers = await checkFormAnswers(serviceClient, "folder", teamId, { name: parsed.name }, { standard: payload.standard ?? {}, custom: payload.custom ?? {} });
   } catch (fieldsError) {
     return internalError(request, fieldsError, "read folder fields");
   }
@@ -62,44 +64,48 @@ export async function handleCreateFolder(ctx: MutationContext): Promise<Response
 
   const { data, error } = await serviceClient
     .from("document_folders")
-    .insert({ [folderOwner(record)]: recordId, parent_id: parentId, name: parsed.name, custom: answers.values, created_by: callerId })
-    .select("id")
+    .insert({ [folderOwner(record)]: recordId, parent_id: parentId, name: parsed.name, ...standardToRow("folder", answers.standard ?? {}), custom: answers.custom ?? {}, created_by: callerId })
+    .select("id, code")
     .single();
   if (isDuplicate(error)) return jsonResponse({ error: SAME_NAME }, request, 409);
   // The client or engagement named isn't there.
   if ((error as { code?: string } | null)?.code === "23503") return jsonResponse({ error: "Record not found." }, request, 404);
   if (error || !data) return internalError(request, error, "create folder");
-  return jsonResponse({ message: "Folder created.", id: data.id }, request);
+  return jsonResponse({ message: "Folder created.", id: data.id, code: data.code }, request);
 }
 
-/** POST { folderId, name, custom? }: without `custom` its answers stay as they are. */
+/** POST { folderId, name, standard?, custom? }: without `standard` or `custom` those answers stay as they are. */
 export async function handleRenameFolder(ctx: MutationContext): Promise<Response> {
-  const { serviceClient, request, payload } = ctx;
+  const { serviceClient, callerId, request, payload } = ctx;
   const refused = await folderKeeperRefusal(ctx);
   if (refused) return refused;
   const folder = await namedFolder(ctx, payload.folderId);
   if (folder instanceof Response) return folder;
   const parsed = parseFolderName(payload.name);
   if (!parsed.ok) return jsonResponse({ error: parsed.error }, request, 400);
-  let custom: Record<string, string> | null = null;
-  if (payload.custom !== undefined) {
-    let answers;
-    try {
-      answers = await checkFormAnswers(serviceClient, "folder", String(folder.team_id), payload.custom, folder.custom, String(folder.id));
-    } catch (fieldsError) {
-      return internalError(request, fieldsError, "read folder fields");
-    }
-    if (!answers.ok) return jsonResponse({ error: answers.error }, request, 400);
-    custom = answers.values;
+  let answers;
+  try {
+    answers = await checkFormAnswers(serviceClient, "folder", String(folder.team_id), { name: parsed.name },
+      { standard: payload.standard, custom: payload.custom }, { standard: standardFromRow("folder", folder), custom: folder.custom }, String(folder.id));
+  } catch (fieldsError) {
+    return internalError(request, fieldsError, "read folder fields");
   }
-  const { error } = await serviceClient.from("document_folders").update({ name: parsed.name, ...(custom ? { custom } : {}) }).eq("id", folder.id);
+  if (!answers.ok) return jsonResponse({ error: answers.error }, request, 400);
+  const { error } = await serviceClient.from("document_folders").update({
+    name: parsed.name,
+    ...(answers.standard ? standardToRow("folder", answers.standard) : {}),
+    ...(answers.custom ? { custom: answers.custom } : {}),
+    updated_at: new Date().toISOString(),
+    updated_by: callerId,
+  }).eq("id", folder.id);
   if (isDuplicate(error)) return jsonResponse({ error: SAME_NAME }, request, 409);
   if (error) return internalError(request, error, "rename folder");
   return jsonResponse({ message: "Folder renamed." }, request);
 }
 
-/** POST { folderId, parentId | null }: move a folder and all that is in it under another folder of the same
- *  client or engagement, or onto the record itself. Its path and lock follow from where it lands (triggers). */
+/** POST { folderId, parentId | null, to?: { record, recordId } }: move a folder and all that is in it under another
+ *  folder of the same client or engagement, or onto the record itself. Its path and lock follow from where it lands
+ *  (triggers). With `to` naming another record it goes there, its files with it (see moveFolderToRecord). */
 export async function handleMoveFolder(ctx: MutationContext): Promise<Response> {
   const { serviceClient, request, payload } = ctx;
   const refused = await folderKeeperRefusal(ctx);
@@ -109,6 +115,8 @@ export async function handleMoveFolder(ctx: MutationContext): Promise<Response> 
   const where = (row: Record<string, unknown>) =>
     row.engagement_id ? { record: "engagement", recordId: String(row.engagement_id) } : { record: "client", recordId: String(row.client_id) };
   const from = where(folder);
+  const to = payload.to && typeof payload.to === "object" ? payload.to as Row : null;
+  if (to && (String(to.record) !== from.record || String(to.recordId) !== from.recordId)) return moveFolderToRecord(ctx, folder, from, to);
   let parentId: string | null = null;
   let target: { record: string; recordId: string; path: string[] } | null = null;
   if (payload.parentId !== null && payload.parentId !== undefined) {
@@ -126,10 +134,134 @@ export async function handleMoveFolder(ctx: MutationContext): Promise<Response> 
   const refusal = folderMoveRefusal({ id: String(folder.id), ...from }, target);
   if (refusal) return jsonResponse({ error: refusal }, request, 400);
   if ((folder.parent_id ?? null) === parentId) return jsonResponse({ message: "Folder moved." }, request);
-  const { error } = await serviceClient.from("document_folders").update({ parent_id: parentId }).eq("id", folder.id);
+  const { error } = await serviceClient.from("document_folders")
+    .update({ parent_id: parentId, updated_at: new Date().toISOString(), updated_by: ctx.callerId }).eq("id", folder.id);
   if (isDuplicate(error)) return jsonResponse({ error: SAME_NAME }, request, 409);
   if (error) return internalError(request, error, "move folder");
   return jsonResponse({ message: "Folder moved." }, request);
+}
+
+/**
+ * A folder going to another client or engagement, with every folder and live file in it, all or nothing. Each file
+ * has to pass what moving it alone there would ask (move_document with `check`), so a held, retained or view-only
+ * file, or a category the place doesn't offer, keeps the whole folder where it is. The stored versions cross buckets
+ * first and come back if the rows don't follow. Files in the Recycle Bin stay on the old record.
+ */
+async function moveFolderToRecord(ctx: MutationContext, folder: Row, from: { record: string; recordId: string }, to: Row): Promise<Response> {
+  const { serviceClient, callerId, request, payload } = ctx;
+  const toRecord = String(to.record);
+  const toId = String(to.recordId);
+  if (!isRegister(toRecord) || !isUuid(toId)) return jsonResponse({ error: "Invalid destination." }, request, 400);
+  const target = await fileableTarget(ctx, toRecord, toId);
+  if (target instanceof Response) return target;
+  if (!ctx.caller.globalAdmin && String(folder.team_id) !== target.teamId) {
+    return jsonResponse({ error: "A folder can only move within its team." }, request, 403);
+  }
+  let parentId: string | null = null;
+  let parentName: string | null = null;
+  if (payload.parentId !== null && payload.parentId !== undefined) {
+    const parent = await namedFolder(ctx, payload.parentId);
+    if (parent instanceof Response) return parent;
+    if (parent[folderOwner(toRecord)] !== toId) return jsonResponse({ error: "That folder is not on the place the folder is going to." }, request, 400);
+    parentId = String(parent.id);
+    parentName = String(parent.name);
+  } else {
+    const place = await namedPlace(ctx, toRecord, toId, "write");
+    if (place instanceof Response) return place;
+  }
+
+  // The folder and every folder under it, the live files in them, and every version of those.
+  const tree = await selectAllRows(() => serviceClient.from("document_folders").select("id").contains("path", [folder.id]).order("id"));
+  if (tree.error) return internalError(request, tree.error, "read folder contents");
+  const files = await selectForIds(tree.data.map((row) => String(row.id)), (chunk) =>
+    serviceClient.from("files").select("id").in("folder_id", chunk).is("archived_at", null).order("id"));
+  if (files.error) return internalError(request, files.error, "read folder contents");
+  const familyIds = files.data.map((row) => String(row.id));
+  const versions = await selectForIds(familyIds, (chunk) =>
+    serviceClient.from("file_versions").select("id, file_id, file_name, storage_path, inspection, archived_at").in("file_id", chunk).order("id"));
+  if (versions.error) return internalError(request, versions.error, "read folder contents");
+  // One live version names each file to the checks and the file's history.
+  const named = new Map<string, Row>();
+  for (const v of versions.data as Row[]) if (!v.archived_at && !named.has(String(v.file_id))) named.set(String(v.file_id), v);
+
+  // A few at a time, as each check reads the database several times.
+  const reasons: string[] = [];
+  const toCheck = [...named.values()];
+  for (let i = 0; i < toCheck.length; i += 10) {
+    const answers = await Promise.all(toCheck.slice(i, i + 10).map(async (v) => {
+      const response = await handleMoveDocument({
+        ...ctx,
+        payload: { record: from.record, documentId: v.id, folderId: null, to: { record: toRecord, recordId: toId }, check: true },
+      });
+      if (response.ok) return null;
+      if (response.status >= 500) return { failed: true, reason: "" };
+      const body = await response.json().catch(() => null);
+      // A file the caller can't see reads as not there; that is said plainly, without naming it.
+      const reason = response.status === 404 ? "Some of its files are hidden from you." : typeof body?.error === "string" ? body.error : "One of its files can't be moved.";
+      return { failed: false, reason };
+    }));
+    for (const answer of answers) {
+      if (!answer) continue;
+      if (answer.failed) return internalError(request, null, "check folder files");
+      reasons.push(answer.reason);
+    }
+  }
+  const stuck = folderFilesMoveRefusal(reasons);
+  if (stuck) return jsonResponse({ error: stuck }, request, 400);
+
+  // A client's files and an engagement's are kept in different buckets.
+  const source = REGISTER[from.record];
+  const dest = REGISTER[toRecord];
+  const crossed: string[] = [];
+  const putBack = async () => {
+    for (const path of crossed) {
+      const { error } = await serviceClient.storage.from(dest.bucket).move(path, path, { destinationBucket: source.bucket });
+      if (error) console.error("move folder: could not put back", path, error.message);
+    }
+  };
+
+  const entry = {
+    actor: callerId,
+    action: "folder_moved" as const,
+    kind: "folder",
+    targetId: String(folder.id),
+    targetName: String(folder.name),
+    detail: `To "${target.name}"${parentName ? `, "${parentName}"` : ""}${familyIds.length > 0 ? `, with ${familyIds.length} files` : ""}`,
+    clientId: typeof folder.client_id === "string" ? folder.client_id : null,
+    engagementId: typeof folder.engagement_id === "string" ? folder.engagement_id : null,
+  };
+  const failed = await audited(serviceClient, request, entry, async () => {
+    if (source.bucket !== dest.bucket) {
+      for (const version of versions.data as Row[]) {
+        // A version refused on inspection has no stored file left to take across.
+        if (version.inspection === "refused") continue;
+        const path = String(version.storage_path);
+        const { error } = await serviceClient.storage.from(source.bucket).move(path, path, { destinationBucket: dest.bucket });
+        if (error) {
+          await putBack();
+          return internalError(request, error, "move stored file");
+        }
+        crossed.push(path);
+      }
+    }
+    const { data: done, error } = await serviceClient.rpc("move_folder_to_record", {
+      p_folder: folder.id,
+      p_to: toRecord,
+      p_to_id: toId,
+      p_parent: parentId,
+      p_families: familyIds,
+    });
+    if (error || done !== true) await putBack();
+    if (isDuplicate(error) && clashOf(error) !== "name") return jsonResponse({ error: SAME_NAME }, request, 409);
+    if (error) return internalError(request, error, "move folder");
+    return done === true ? null : jsonResponse({ error: "Something was added to this folder just now. Try again." }, request, 409);
+  });
+  if (failed) return failed;
+  for (const v of named.values()) {
+    await logDocumentEvent(serviceClient, { record: toRecord, id: v.id, family_id: v.file_id, file_name: v.file_name }, "moved", callerId,
+      `With the folder "${folder.name}" to "${target.name}". Approval starts again.`);
+  }
+  return jsonResponse({ message: "Folder moved.", moved: familyIds.length }, request);
 }
 
 /**
@@ -209,16 +341,31 @@ export async function handleDeleteFolder(ctx: MutationContext): Promise<Response
 
   // One transaction: the versions checked go to the recycle bin, every file under the folder moves up, and the
   // folders go. False when a live version under it is not one of those checked: something was filed meanwhile.
-  const { data: done, error } = await serviceClient.rpc("delete_folder_with_files", {
-    p_folder: folder.id,
-    p_versions: versions.data.map((v) => String(v.id)),
-    p_by: callerId,
+  // The folder's own line is in the audit log before it goes; its files' lines follow.
+  const inside = [treeIds.length > 1 ? `${treeIds.length - 1} folders inside` : "", fileIds.length > 0 ? `${fileIds.length} files to the Recycle Bin` : ""].filter(Boolean).join(", ");
+  const entry = {
+    actor: callerId,
+    action: "folder_deleted" as const,
+    kind: "folder",
+    targetId: String(folder.id),
+    targetName: String(folder.name),
+    detail: inside || null,
+    clientId: typeof folder.client_id === "string" ? folder.client_id : null,
+    engagementId: typeof folder.engagement_id === "string" ? folder.engagement_id : null,
+  };
+  const failed = await audited(serviceClient, request, entry, async () => {
+    const { data: done, error } = await serviceClient.rpc("delete_folder_with_files", {
+      p_folder: folder.id,
+      p_versions: versions.data.map((v) => String(v.id)),
+      p_by: callerId,
+    });
+    if (clashOf(error) === "name") {
+      return jsonResponse({ error: "A file in this folder has the same name as one already where its files would go. Rename or move it first." }, request, 409);
+    }
+    if (error) return internalError(request, error, "delete folder");
+    return done === true ? null : jsonResponse({ error: "Something was added to this folder just now. Try again." }, request, 409);
   });
-  if (clashOf(error) === "name") {
-    return jsonResponse({ error: "A file in this folder has the same name as one already where its files would go. Rename or move it first." }, request, 409);
-  }
-  if (error) return internalError(request, error, "delete folder");
-  if (done !== true) return jsonResponse({ error: "Something was added to this folder just now. Try again." }, request, 409);
+  if (failed) return failed;
   for (const v of versions.data) {
     await logDocumentEvent(serviceClient, { record, id: v.id, family_id: v.file_id, file_name: v.file_name }, "removed", callerId, `With the folder "${folder.name}"`);
   }

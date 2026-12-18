@@ -42,6 +42,13 @@ export function folderFilesRefusal(reasons: readonly string[]): string | null {
   return `${many} go to the recycle bin, so nothing was deleted. ${reasons[0]}`;
 }
 
+/** The same for moving a folder to another client or engagement: its files go with it or nothing moves. */
+export function folderFilesMoveRefusal(reasons: readonly string[]): string | null {
+  if (reasons.length === 0) return null;
+  const many = reasons.length === 1 ? "1 file in this folder can't" : `${reasons.length} files in this folder can't`;
+  return `${many} move, so nothing was moved. ${reasons[0]}`;
+}
+
 /**
  * Why a folder can't move under `target`, or null when it can. `target` is null for the record itself;
  * otherwise its record and the path down to it, the folder's own id last.

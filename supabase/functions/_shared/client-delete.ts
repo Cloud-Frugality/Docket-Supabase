@@ -80,8 +80,8 @@ export async function deleteSomeClientFiles(serviceClient: ServiceClient, client
   return gone;
 }
 
-/** The line a deleted client leaves in the admin history. */
-export function logClientDeleted(serviceClient: ServiceClient, actor: string, clientId: string, client: ClientToDelete, files: number): Promise<void> {
+/** The line a deleted client leaves in the admin history, and in the audit log unless it is there already (`audited`). */
+export function logClientDeleted(serviceClient: ServiceClient, actor: string, clientId: string, client: ClientToDelete, files: number, audited = false): Promise<void> {
   return logAdminEvent(serviceClient, {
     actor,
     action: "client_deleted",
@@ -89,5 +89,6 @@ export function logClientDeleted(serviceClient: ServiceClient, actor: string, cl
     targetId: clientId,
     teamId: client.teamId,
     detail: { name: client.name, files },
+    audited,
   });
 }
