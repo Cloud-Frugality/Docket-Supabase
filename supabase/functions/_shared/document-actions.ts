@@ -669,7 +669,7 @@ export const BATCH_RUNS: Record<BatchAction, (ctx: MutationContext) => Promise<R
   move: handleMoveDocument,
   copy: handleCopyDocument,
 };
-export type BatchResult = { documentId: string; ok: true } | { documentId: string; ok: false; error: string; code?: string };
+export type BatchResult = { documentId: string; ok: true; newId?: string } | { documentId: string; ok: false; error: string; code?: string };
 
 /**
  * Runs one batch action on one file, as if it had been sent alone, and says
@@ -683,7 +683,8 @@ export async function runBatchItem(ctx: MutationContext, action: BatchAction, it
   } catch (error) {
     response = internalError(ctx.request, error, `batch ${action}`);
   }
-  if (response.ok) return { documentId: item.documentId, ok: true };
   const body = await response.json().catch(() => null);
+  // A copy says the file it made, so the app can offer Undo.
+  if (response.ok) return { documentId: item.documentId, ok: true, ...(typeof body?.id === "string" && action === "copy" ? { newId: body.id } : {}) };
   return { documentId: item.documentId, ok: false, error: typeof body?.error === "string" ? body.error : "An unexpected error occurred. Please try again.", ...(typeof body?.code === "string" ? { code: body.code } : {}) };
 }
