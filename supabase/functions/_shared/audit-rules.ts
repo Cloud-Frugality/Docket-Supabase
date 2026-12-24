@@ -45,6 +45,102 @@ export function scopeRefusal(scope: AuditScope, reader: AuditReader, engagementT
   return allowed ? null : PROJECT_LOG_REFUSAL;
 }
 
+/** The spans the dashboard counts over, in days up to today. */
+export const DASHBOARD_DAYS = [7, 30, 90, 365] as const;
+export const DASHBOARD_SCOPE = "The dashboard is for a team or for everything.";
+
+/** The days a dashboard read asks for (`days`), 30 when it names none, or why not. */
+export function parseDashboardDays(raw: unknown): { ok: true; days: number } | Refused {
+  if (raw === null || raw === undefined || raw === "") return { ok: true, days: 30 };
+  const days = Number(raw);
+  return (DASHBOARD_DAYS as readonly number[]).includes(days) ? { ok: true, days } : no("days must be 7, 30, 90 or 365.");
+}
+
+/**
+ * What a click on the dashboard narrows it to, as dashboard_summary takes it: a person, an action, the day,
+ * week or month that starts on `from`, kinds of file by their endings ("" for none), a client, a category
+ * ("none" for files without one), a status or an approval.
+ */
+export interface DashboardFilter {
+  person?: string;
+  action?: string;
+  from?: string;
+  endings?: string[];
+  client?: string;
+  category?: string;
+  status?: string;
+  approval?: string;
+}
+
+/** The most endings one kind of file can name. */
+export const MAX_DASHBOARD_ENDINGS = 60;
+const DASHBOARD_APPROVALS = ["none", "pending", "approved", "sent_back"];
+const DASHBOARD_PICKS: [keyof DashboardFilter, string][] = [
+  ["person", "person"], ["action", "action"], ["from", "date"], ["endings", "file type"],
+  ["client", "client"], ["category", "category"], ["status", "status"], ["approval", "approval"],
+];
+
+/**
+ * The dashboard's picks as sent (`person`, `did`, `from`, `endings` as a JSON list, `client`, `category`,
+ * `status`, `approval`), or why not. Nothing sent is no filter.
+ */
+export function parseDashboardFilter(raw: Raw): { ok: true; filter: DashboardFilter } | Refused {
+  const sent = (key: string) => (typeof raw[key] === "string" ? (raw[key] as string).trim() : "");
+  const filter: DashboardFilter = {};
+  for (const key of ["person", "client"] as const) {
+    const id = sent(key);
+    if (!id) continue;
+    if (!isUuid(id)) return no(`${key} must be an id.`);
+    filter[key] = id.toLowerCase();
+  }
+  const did = sent("did");
+  if (did) {
+    if (!/^[a-z][a-z0-9_]{0,59}$/.test(did)) return no("did must be an action.");
+    filter.action = did;
+  }
+  const from = sent("from");
+  if (from) {
+    if (!isIsoDateString(from)) return no("from must be a date, as 2026-12-31.");
+    filter.from = from;
+  }
+  const category = sent("category");
+  if (category) {
+    if (category !== "none" && !isUuid(category)) return no("category must be an id, or none.");
+    filter.category = category.toLowerCase();
+  }
+  const status = sent("status");
+  if (status) {
+    if (status.length > 60) return no("status is too long.");
+    filter.status = status;
+  }
+  const approval = sent("approval");
+  if (approval) {
+    if (!DASHBOARD_APPROVALS.includes(approval)) return no("approval must be none, pending, approved or sent_back.");
+    filter.approval = approval;
+  }
+  const endings = sent("endings");
+  if (endings) {
+    let list: unknown;
+    try {
+      list = JSON.parse(endings);
+    } catch {
+      list = null;
+    }
+    const fits = Array.isArray(list) && list.length > 0 && list.length <= MAX_DASHBOARD_ENDINGS &&
+      list.every((e) => typeof e === "string" && e.length <= 100);
+    if (!fits) return no(`endings must be a list of up to ${MAX_DASHBOARD_ENDINGS} file endings.`);
+    filter.endings = (list as string[]).map((e) => e.toLowerCase());
+  }
+  return { ok: true, filter };
+}
+
+/** What a dashboard read was narrowed by, for its line in the log: "", or ", narrowed by person and client". */
+export function dashboardFilterText(filter: DashboardFilter): string {
+  const by = DASHBOARD_PICKS.filter(([key]) => filter[key] !== undefined).map(([, word]) => word);
+  if (by.length === 0) return "";
+  return ", narrowed by " + (by.length === 1 ? by[0] : `${by.slice(0, -1).join(", ")} and ${by[by.length - 1]}`);
+}
+
 /** What one item's own history can be read for. */
 export const HISTORY_KINDS = ["file", "card", "client", "engagement"] as const;
 export const CLIENT_HISTORY_REFUSAL = "Only the client's team admins or an auditor can read this client's history.";

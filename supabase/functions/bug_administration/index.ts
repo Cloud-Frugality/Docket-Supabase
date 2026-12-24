@@ -1,6 +1,6 @@
 import { internalError, jsonResponse, readPayload } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
-import { RATE_LIMIT_RESPONSE, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { CRASHES_A_DAY, RATE_LIMIT_RESPONSE, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { callerTeams } from "../_shared/permissions.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { parseCrash } from "../_shared/crash-report.ts";
@@ -82,7 +82,9 @@ Deno.serve((request) =>
 
     // 5 in a row, then one every 6s: plenty for one person, and a crash loop stays bounded.
     const allowed = await takeRateLimitToken(serviceClient, `bug:${callerId}`, 5, 1 / 6);
-    if (!allowed) return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
+    // And no more than so many in a day, so one PC can't bury everyone else's.
+    const today = allowed && await takeRateLimitToken(serviceClient, `bug-day:${callerId}`, CRASHES_A_DAY, CRASHES_A_DAY / 86400);
+    if (!today) return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
 
     const payload = await readPayload(request);
     const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";

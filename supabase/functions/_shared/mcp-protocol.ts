@@ -103,6 +103,9 @@ async function answerOne(message: unknown, server: McpServer): Promise<RpcRespon
   }
 }
 
+/** The most messages one batch may hold: far more than an assistant sends, far fewer than would keep the server busy. */
+export const MAX_BATCH_MESSAGES = 20;
+
 /**
  * The answer to a POST's body: one message or a batch of them. Null when nothing needs an answer (only
  * notifications), which the function sends as 202 with no body.
@@ -110,6 +113,7 @@ async function answerOne(message: unknown, server: McpServer): Promise<RpcRespon
 export async function answer(body: unknown, server: McpServer): Promise<RpcResponse | RpcResponse[] | null> {
   if (Array.isArray(body)) {
     if (body.length === 0) return rpcError(null, RPC.invalidRequest, "Invalid request.");
+    if (body.length > MAX_BATCH_MESSAGES) return rpcError(null, RPC.invalidRequest, `Send ${MAX_BATCH_MESSAGES} messages or fewer at once.`);
     const answers: RpcResponse[] = [];
     // One at a time, so a batch can't run many tools at once.
     for (const message of body) {

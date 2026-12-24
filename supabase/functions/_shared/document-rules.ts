@@ -20,6 +20,16 @@ export function binScope(
   return { ok: true, uploader: readLevel >= 2 && deleteLevel >= 2 ? null : callerId };
 }
 
+/**
+ * Whether someone may read a file by its removed state: one still live, always (its older versions too); one
+ * removed altogether, only whoever may open the recycle bin and see it there.
+ */
+export function removedReadable(removed: boolean, readLevel: number, deleteLevel: number, callerId: string, uploaderId: unknown): boolean {
+  if (!removed) return true;
+  const bin = binScope(readLevel, deleteLevel, callerId);
+  return bin.ok && (bin.uploader === null || bin.uploader === uploaderId);
+}
+
 export const MAX_BIN_DAYS = 3650;
 
 /** How long the recycle bin keeps a removed file, as sent: whole days, or null to keep it until deleted by hand. */

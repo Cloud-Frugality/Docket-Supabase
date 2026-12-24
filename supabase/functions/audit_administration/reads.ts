@@ -5,8 +5,11 @@ import { callerLevel, LEVEL_OWN } from "../_shared/permissions.ts";
 import { clientsFor, engagementsFor, registerFor } from "../_shared/document-access-load.ts";
 import { boardLevel, BOARDS_OFF, homeSeen, type AccessEntry, type AccessKind } from "../_shared/boards.ts";
 import { writeAudit } from "../_shared/audit.ts";
-import { cursorOf, HISTORY_KINDS, MAX_AUDIT_PEOPLE, MAX_ITEM_ENTRIES, parseCursor, parseLimit, recordHistoryRefusal, searchText } from "../_shared/audit-rules.ts";
-import { checkedSearch, readRows, toLines, type AuditContext, type Row } from "./context.ts";
+import {
+  cursorOf, dashboardFilterText, DASHBOARD_SCOPE, HISTORY_KINDS, MAX_AUDIT_PEOPLE, MAX_ITEM_ENTRIES, parseCursor, parseDashboardFilter, parseLimit, recordHistoryRefusal, searchText,
+} from "../_shared/audit-rules.ts";
+import { MAX_CARD_LIST, parseCardList, parseDashboardSpan, spanText, type DashboardSpan } from "../_shared/dashboard-rules.ts";
+import { checkedSearch, readRows, toLines, withItems, type AuditContext, type Row } from "./context.ts";
 
 // The audit log's reads.
 
@@ -59,7 +62,8 @@ export async function readLog(ctx: AuditContext, params: URLSearchParams): Promi
     // One more than the page, to know whether another follows.
     const rows = await readRows(serviceClient, search, cursor, limit + 1);
     const page = rows.slice(0, limit);
-    const entries = await toLines(serviceClient, page);
+    // Each with where its item is now, so an opened line can go to it.
+    const entries = await withItems(serviceClient, await toLines(serviceClient, page));
     if (!cursor) {
       await writeAudit(serviceClient, {
         actor: callerId,
@@ -86,6 +90,91 @@ export async function readPeople(ctx: AuditContext, params: URLSearchParams): Pr
   const { data, error } = await serviceClient.rpc("audit_people", { p_team: search.scope.teamId, p_engagement: search.scope.engagementId, p_limit: MAX_AUDIT_PEOPLE });
   if (error) return internalError(request, error, "audit people");
   return jsonResponse({ people: ((data ?? []) as Row[]).map((p) => ({ id: p.id, name: p.name ?? "Unknown" })) }, request);
+}
+
+/**
+ * GET ?action=dashboard&scope=all|team&id=&days=7|30|90|365&zone= (or &start=&end=, two days): the dashboard's
+ * numbers for everything or one team: what is held (files, storage, kinds, categories, statuses, the largest
+ * clients, what needs someone), and what happened in the span (files added over time, the most active people,
+ * what was done, the files opened most, who opened far more than usual).
+ * `cards` is the same for the boards' cards: open, overdue, added and finished, by person, board, priority,
+ * status and how long open.
+ * A click on it narrows it (`person`, `did`, `from`, `endings`, `client`, `category`, `status`, `approval`):
+ * every number then counts only what matches, but the chart a pick was made on, which keeps its other marks.
+ * It names people, so it is for whoever may read that scope's log, and reading it is written to the log.
+ */
+export async function readDashboard(ctx: AuditContext, params: URLSearchParams): Promise<Response> {
+  const { request, serviceClient, callerId } = ctx;
+  if (params.get("scope") === "project") return jsonResponse({ error: DASHBOARD_SCOPE }, request, 400);
+  const raw = Object.fromEntries(params);
+  const span = parseDashboardSpan(raw);
+  if (!span.ok) return jsonResponse({ error: span.error }, request, 400);
+  const picked = parseDashboardFilter(raw);
+  if (!picked.ok) return jsonResponse({ error: picked.error }, request, 400);
+  const search = await checkedSearch(ctx, { scope: params.get("scope"), id: params.get("id"), zone: params.get("zone") });
+  if (search instanceof Response) return search;
+  try {
+    // The files' numbers and the cards', counted side by side.
+    const asked = { p_team: search.scope.teamId, p_zone: search.zone, p_filter: picked.filter, ...spanAsked(span.span) };
+    const [files, cards] = await Promise.all([serviceClient.rpc("dashboard_summary", asked), serviceClient.rpc("dashboard_cards", asked)]);
+    if (files.error) throw files.error;
+    if (cards.error) throw cards.error;
+    const data = { ...(files.data as Row), cards: cards.data };
+    await writeAudit(serviceClient, {
+      actor: callerId,
+      action: "audit_viewed",
+      kind: "audit_log",
+      targetName: search.scope.label,
+      teamId: search.scope.teamId,
+      detail: `Dashboard for ${search.scope.label}, ${spanText(span.span)}${dashboardFilterText(picked.filter)}` + (ctx.via ? `. By the assistant "${ctx.via}"` : ""),
+    });
+    return jsonResponse(data, request);
+  } catch (error) {
+    return internalError(request, error, "dashboard");
+  }
+}
+
+// The span as the dashboard's SQL takes it. Two days go only when picked, so this still calls the SQL before
+// 20270102000301 as it was.
+function spanAsked(span: DashboardSpan): Row {
+  return span.start ? { p_days: span.days, p_start: span.start, p_end: span.end } : { p_days: span.days };
+}
+
+/**
+ * GET ?action=card_list&scope=all|team&id=&which=&zone=&person=&client=&days= (or &start=&end=): the cards one of
+ * the dashboard's card numbers counts (`which`: open, unassigned, blocked, overdue, soon, later, nodue, finished,
+ * age0 to age4), by the same scope and picks, 200 at most with `total`. For whoever may read the dashboard, and
+ * written to the log as it is.
+ */
+export async function readCardList(ctx: AuditContext, params: URLSearchParams): Promise<Response> {
+  const { request, serviceClient, callerId } = ctx;
+  if (params.get("scope") === "project") return jsonResponse({ error: DASHBOARD_SCOPE }, request, 400);
+  const raw = Object.fromEntries(params);
+  const which = parseCardList(params.get("which"));
+  if (!which.ok) return jsonResponse({ error: which.error }, request, 400);
+  const span = parseDashboardSpan(raw);
+  if (!span.ok) return jsonResponse({ error: span.error }, request, 400);
+  const picked = parseDashboardFilter(raw);
+  if (!picked.ok) return jsonResponse({ error: picked.error }, request, 400);
+  const search = await checkedSearch(ctx, { scope: params.get("scope"), id: params.get("id"), zone: params.get("zone") });
+  if (search instanceof Response) return search;
+  try {
+    const { data, error } = await serviceClient.rpc("dashboard_card_list", {
+      p_team: search.scope.teamId, p_zone: search.zone, p_filter: picked.filter, p_which: which.which, ...spanAsked(span.span), p_limit: MAX_CARD_LIST,
+    });
+    if (error) throw error;
+    await writeAudit(serviceClient, {
+      actor: callerId,
+      action: "audit_viewed",
+      kind: "audit_log",
+      targetName: search.scope.label,
+      teamId: search.scope.teamId,
+      detail: `Dashboard's cards (${which.which}) for ${search.scope.label}, ${spanText(span.span)}${dashboardFilterText(picked.filter)}`,
+    });
+    return jsonResponse(data, request);
+  } catch (error) {
+    return internalError(request, error, "dashboard cards");
+  }
 }
 
 /** The file an id names (a version's or the file's own), if the caller may see it. Throws on a read error. */

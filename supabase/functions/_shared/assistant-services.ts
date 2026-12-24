@@ -20,12 +20,13 @@ export const isAssistantService = (value: unknown): value is AssistantService =>
 /** What each service is on: the services switched on, each with its own list. A service left out is off. */
 export type ServiceAbilities = Partial<Record<AssistantService, AssistantAbility[]>>;
 
-// The hosts each service's apps return to. A host matches itself and anything under it.
+// The hosts each service's own assistant returns to, each named in full. Never a whole domain: anyone can put
+// a page of their own on script.google.com or sites.google.com, and an app returning there is not Google's.
 const HOSTS: [AssistantService, string[]][] = [
   ["anthropic", ["claude.ai", "claude.com"]],
-  ["openai", ["chatgpt.com", "openai.com"]],
-  ["google", ["google.com"]],
-  ["microsoft", ["microsoft.com", "cloud.microsoft", "office.com", "vscode.dev"]],
+  ["openai", ["chatgpt.com", "chat.openai.com", "platform.openai.com"]],
+  ["google", ["gemini.google.com"]],
+  ["microsoft", ["copilot.microsoft.com", "m365.cloud.microsoft", "vscode.dev", "insiders.vscode.dev"]],
 ];
 
 /** The service a return address belongs to. Anything not https on a known host is another app, this PC's included. */
@@ -38,9 +39,7 @@ export function serviceOfAddress(uri: string): AssistantService {
   }
   if (url.protocol !== "https:") return "other";
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
-  for (const [service, roots] of HOSTS) {
-    if (roots.some((root) => host === root || host.endsWith(`.${root}`))) return service;
-  }
+  for (const [service, hosts] of HOSTS) if (hosts.includes(host)) return service;
   return "other";
 }
 

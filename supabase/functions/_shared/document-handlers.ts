@@ -22,6 +22,7 @@ import {
   MAX_BULK_FILES,
   parseDocumentMetadata,
   removalRefusal,
+  removedReadable,
   SAME_FILE_NAME,
   type AllowedTypes,
   type DocumentRecord,
@@ -158,6 +159,18 @@ async function documentsDeleteLevel(ctx: DocumentHandlerContext): Promise<number
   return callerLevel(ctx.serviceClient, ctx.callerId, "Documents", "delete");
 }
 
+/**
+ * Whether the caller may open a removed version: always while its file has a live one, and otherwise only if they
+ * may see it in the recycle bin. Throws on a read error.
+ */
+export async function removedFileReadable(serviceClient: ServiceClient, callerId: string, readLevel: number, familyId: unknown, uploaders: readonly unknown[]): Promise<boolean> {
+  const { data, error } = await serviceClient.from("files").select("archived_at").eq("id", familyId).maybeSingle();
+  if (error) throw error;
+  if (!data?.archived_at) return true;
+  const deleteLevel = await callerLevel(serviceClient, callerId, "Documents", "delete");
+  return uploaders.some((id) => removedReadable(true, readLevel, deleteLevel, callerId, id));
+}
+
 function mayManageRemoved(level: number, uploadedBy: string | null, callerId: string): boolean {
   return level >= LEVEL_ALL || (level === LEVEL_OWN && !!uploadedBy && uploadedBy === callerId);
 }
@@ -279,10 +292,15 @@ export async function handleListDocuments(
     return internalError(request, holdError, `read ${cfg.entityLabel} hold`);
   }
   const now = new Date();
+  // A file removed altogether is the recycle bin's: only for whoever may see it there. Older versions of a live one stay.
+  const live = new Set(rows.filter((r) => !r.archived_at).map((r) => r.family_id));
+  const shown = cfg.record === "feature_request"
+    ? rows
+    : rows.filter((r) => removedReadable(!live.has(r.family_id), scope.own ? LEVEL_OWN : LEVEL_ALL, deleteLevel, ctx.callerId, r.uploaded_by));
 
   return jsonResponse(
     {
-      documents: rows.map((row) => {
+      documents: shown.map((row) => {
         // A hold or a retention period comes first: nobody removes those.
         const refusal = row.archived_at
           ? null
@@ -363,6 +381,16 @@ export async function handleDocumentUrl(
       .eq("record", cfg.record).eq("id", documentId);
     if (ownError) return internalError(request, ownError, `read ${cfg.entityLabel} document`);
     if (!count) return jsonResponse({ error: "Document not found." }, request, 404);
+  }
+
+  if (doc.archived_at && cfg.record !== "feature_request") {
+    try {
+      if (!(await removedFileReadable(ctx.serviceClient, ctx.callerId, scope.own ? LEVEL_OWN : LEVEL_ALL, doc.family_id, [doc.uploaded_by]))) {
+        return jsonResponse({ error: "Document not found." }, request, 404);
+      }
+    } catch (removedError) {
+      return internalError(request, removedError, "read document state");
+    }
   }
 
   const unchecked = inspectionRefusal(doc.inspection, doc.inspection_note);
@@ -937,7 +965,7 @@ export async function updateDocumentMetadata(
   if (refusal) return jsonResponse({ error: refusal }, request, 403);
 
   const m = parsed.value;
-  const { error } = await ctx.serviceClient
+  let save = ctx.serviceClient
     .from(cfg.table)
     .update({
       // A client's or engagement's file keeps its category by id; a feature request's type is a word.
@@ -951,7 +979,11 @@ export async function updateDocumentMetadata(
       updated_by: ctx.callerId,
     })
     .eq("id", doc.id);
+  // Sent, or decided, between the checks above and now: those checks no longer hold, so nothing is saved.
+  if (cfg.record !== "feature_request") save = save.eq("approval_state", doc.approval_state);
+  const { data: saved, error } = await save.select("id");
   if (error) return internalError(request, error, `update ${cfg.entityLabel} document`);
+  if (!saved?.length) return jsonResponse({ error: "This document's approval changed just now. Close it and open it again." }, request, 409);
   await logDocumentEvent(
     ctx.serviceClient,
     historyOf(cfg, doc),

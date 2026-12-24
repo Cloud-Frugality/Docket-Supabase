@@ -19,7 +19,7 @@ import { type BatchAction, type BatchItem } from "./document-list.ts";
 import { inspectionRefusal, SAME_FILE_NAME, type DocumentRecord } from "./document-rules.ts";
 import { placeHoldRefusal, submitRefusal } from "./file-approval.ts";
 import { disposalRefusal, extensionRefusal, latestRetention, MAX_DISPOSAL_REASON } from "./document-disposal.ts";
-import { pathInReach, placeRefusal, VIEW_ONLY } from "./document-access.ts";
+import { LEAVES_RESTRICTION, LEAVING_RESTRICTION, leavesRestriction, pathInReach, placeRefusal, VIEW_ONLY } from "./document-access.ts";
 import { fileCanEdit, loadReach, placeFor, placeHold, registerFor, type Place } from "./document-access-load.ts";
 import { fileEntry, logDocumentEvent } from "./document-events-log.ts";
 import { audited } from "./audit-guard.ts";
@@ -311,7 +311,9 @@ export async function fileableTarget(ctx: MutationContext, record: string, id: s
  * POST { record, documentId, folderId | null, to?: { record, recordId } }:
  * move a file, every version with it. Without `to` it stays on its record and
  * only changes folder. With one it goes to another client or engagement the
- * caller may add to, and its approval starts again there.
+ * caller may add to, and its approval starts again there. Going from a restricted
+ * place to one that isn't is refused (409, code leaves_restriction) unless
+ * `leaveRestricted` is true, so the app can ask first.
  */
 export async function handleMoveDocument(ctx: MutationContext): Promise<Response> {
   const { serviceClient, callerId, request, payload } = ctx;
@@ -356,6 +358,20 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
     if (!checkOnly && await nameTaken(folderId)) return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
   } catch (nameError) {
     return internalError(request, nameError, "check document name");
+  }
+
+  // Out of a restricted place to one that isn't, everyone in the team would see it: asked about first.
+  if (!checkOnly && payload.leaveRestricted !== true) {
+    try {
+      const { data: now, error } = await serviceClient.from("files").select("path, lock_root").eq("id", row.family_id).maybeSingle();
+      if (error) throw error;
+      const place = await placeFor(serviceClient, callerId, folderId ? "folder" : toRecord, folderId ?? toId);
+      if (now && leavesRestriction({ id: String(row.family_id), lockRoot: typeof now.lock_root === "string" ? now.lock_root : null }, place?.locked === true)) {
+        return jsonResponse({ error: LEAVING_RESTRICTION, code: LEAVES_RESTRICTION }, request, 409);
+      }
+    } catch (error) {
+      return internalError(request, error, "read restriction");
+    }
   }
 
   // Staying on its record, only the folder changes.
@@ -472,13 +488,17 @@ export async function handleRenameDocument(ctx: MutationContext): Promise<Respon
   if (placeHeld) return placeHeld;
 
   const { data: latest, error: latestError } = await serviceClient
-    .from("files").select("file_name, latest_version_id, folder_id").eq("id", row.family_id).maybeSingle();
+    .from("files").select("file_name, latest_version_id, folder_id, approval_state").eq("id", row.family_id).maybeSingle();
   if (latestError) return internalError(request, latestError, "read document versions");
   if (!latest?.latest_version_id) return jsonResponse({ error: "Document not found." }, request, 404);
   const name = typeof payload.fileName === "string" ? payload.fileName.trim() : "";
   const refusal = renameRefusal(String(latest.file_name), name);
   if (refusal) return jsonResponse({ error: refusal }, request, 400);
   if (name === latest.file_name) return jsonResponse({ message: "Document renamed." }, request);
+  // What an approver is looking at doesn't change under them, its name included.
+  if (latest.approval_state === "pending") {
+    return jsonResponse({ error: "This document is waiting for approval and can't be renamed until it's decided." }, request, 400);
+  }
 
   // Someone else has said they are editing it.
   try {
@@ -649,7 +669,7 @@ export const BATCH_RUNS: Record<BatchAction, (ctx: MutationContext) => Promise<R
   move: handleMoveDocument,
   copy: handleCopyDocument,
 };
-export type BatchResult = { documentId: string; ok: true } | { documentId: string; ok: false; error: string };
+export type BatchResult = { documentId: string; ok: true } | { documentId: string; ok: false; error: string; code?: string };
 
 /**
  * Runs one batch action on one file, as if it had been sent alone, and says
@@ -665,5 +685,5 @@ export async function runBatchItem(ctx: MutationContext, action: BatchAction, it
   }
   if (response.ok) return { documentId: item.documentId, ok: true };
   const body = await response.json().catch(() => null);
-  return { documentId: item.documentId, ok: false, error: typeof body?.error === "string" ? body.error : "An unexpected error occurred. Please try again." };
+  return { documentId: item.documentId, ok: false, error: typeof body?.error === "string" ? body.error : "An unexpected error occurred. Please try again.", ...(typeof body?.code === "string" ? { code: body.code } : {}) };
 }

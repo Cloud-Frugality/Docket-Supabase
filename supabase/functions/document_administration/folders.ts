@@ -11,6 +11,8 @@ import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
 import { checkOutRefusal, liveCheckout } from "../_shared/document-checkout.ts";
 import { clashOf, handleRemovalCheck } from "../_shared/document-handlers.ts";
+import { placeFor } from "../_shared/document-access-load.ts";
+import { LEAVES_RESTRICTION, LEAVING_RESTRICTION, leavesRestriction } from "../_shared/document-access.ts";
 import { logDocumentEvent } from "../_shared/document-events-log.ts";
 import { audited } from "../_shared/audit-guard.ts";
 import { ENTITY, fileableTarget, folderOwner, foldersOffRefusal, handleMoveDocument, isRegister, namedFolder, namedPlace, onRecord, REGISTER, type MutationContext, type Row } from "../_shared/document-actions.ts";
@@ -134,12 +136,33 @@ export async function handleMoveFolder(ctx: MutationContext): Promise<Response> 
   const refusal = folderMoveRefusal({ id: String(folder.id), ...from }, target);
   if (refusal) return jsonResponse({ error: refusal }, request, 400);
   if ((folder.parent_id ?? null) === parentId) return jsonResponse({ message: "Folder moved." }, request);
+  const leaving = await leavingRestriction(ctx, folder, parentId ? "folder" : from.record, parentId ?? from.recordId);
+  if (leaving) return leaving;
   const { error } = await serviceClient.from("document_folders")
     .update({ parent_id: parentId, updated_at: new Date().toISOString(), updated_by: ctx.callerId }).eq("id", folder.id);
   if (isDuplicate(error)) return jsonResponse({ error: SAME_NAME }, request, 409);
   if (error) return internalError(request, error, "move folder");
   return jsonResponse({ message: "Folder moved." }, request);
 }
+
+/** A folder going from a restricted place to one that isn't, as the response that asks first; null when it isn't, or the caller has said so. */
+async function leavingRestriction(ctx: MutationContext, folder: Row, kind: string, id: string): Promise<Response | null> {
+  if (ctx.payload.leaveRestricted === true) return null;
+  try {
+    const { data, error } = await ctx.serviceClient.from("document_folders").select("lock_root").eq("id", folder.id).maybeSingle();
+    if (error) throw error;
+    const place = await placeFor(ctx.serviceClient, ctx.callerId, kind, id);
+    const lockRoot = typeof data?.lock_root === "string" ? data.lock_root : null;
+    if (!leavesRestriction({ id: String(folder.id), lockRoot }, place?.locked === true)) return null;
+    return jsonResponse({ error: LEAVING_RESTRICTION, code: LEAVES_RESTRICTION }, ctx.request, 409);
+  } catch (error) {
+    return internalError(ctx.request, error, "read restriction");
+  }
+}
+
+/** The most stored versions a folder may take between a client and an engagement in one request: each is moved to
+ *  another bucket in turn, and one stopped part way would leave files where Docket doesn't look for them. */
+export const MAX_FOLDER_MOVE_VERSIONS = 200;
 
 /**
  * A folder going to another client or engagement, with every folder and live file in it, all or nothing. Each file
@@ -180,6 +203,13 @@ async function moveFolderToRecord(ctx: MutationContext, folder: Row, from: { rec
   const versions = await selectForIds(familyIds, (chunk) =>
     serviceClient.from("file_versions").select("id, file_id, file_name, storage_path, inspection, archived_at").in("file_id", chunk).order("id"));
   if (versions.error) return internalError(request, versions.error, "read folder contents");
+  if (REGISTER[from.record].bucket !== REGISTER[toRecord].bucket && versions.data.length > MAX_FOLDER_MOVE_VERSIONS) {
+    return jsonResponse({
+      error: `This folder holds ${versions.data.length} file versions, and at most ${MAX_FOLDER_MOVE_VERSIONS} can go between a client and an engagement at once. Move the folders inside it one at a time.`,
+    }, request, 400);
+  }
+  const leaving = await leavingRestriction(ctx, folder, parentId ? "folder" : toRecord, parentId ?? toId);
+  if (leaving) return leaving;
   // One live version names each file to the checks and the file's history.
   const named = new Map<string, Row>();
   for (const v of versions.data as Row[]) if (!v.archived_at && !named.has(String(v.file_id))) named.set(String(v.file_id), v);
@@ -242,6 +272,14 @@ async function moveFolderToRecord(ctx: MutationContext, folder: Row, from: { rec
           return internalError(request, error, "move stored file");
         }
         crossed.push(path);
+      }
+      // A version added meanwhile would be left behind in the old bucket.
+      const again = await selectForIds(familyIds, (chunk) => serviceClient.from("file_versions").select("id").in("file_id", chunk).order("id"));
+      if (again.error || again.data.length !== versions.data.length) {
+        await putBack();
+        return again.error
+          ? internalError(request, again.error, "read folder contents")
+          : jsonResponse({ error: "Something was added to this folder just now. Try again." }, request, 409);
       }
     }
     const { data: done, error } = await serviceClient.rpc("move_folder_to_record", {

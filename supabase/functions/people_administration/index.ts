@@ -10,7 +10,8 @@ import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { accountDetails, changesOthersDelegate, inviteRefusal, normalizePersonDetails, normalizeSigning, touchesSigning } from "../_shared/person-rules.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
 import { adminEntry, logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
-import { audited } from "../_shared/audit-guard.ts";
+import { audited, auditedChange } from "../_shared/audit-guard.ts";
+import { teamsByPerson } from "../_shared/person-teams.ts";
 
 // People
 // A person and their login are one profiles row keyed by the auth user id,
@@ -120,27 +121,30 @@ Deno.serve((request) =>
         .filter((id): id is string => typeof id === "string");
       // Roles, expiry and last sign-in go only to a reader of Users & Access Roles.
       const accountLevel = await callerLevel(serviceClient, callerId, ACCOUNT_ENTITY, "read");
-      const [roleResult, displayNameById] = await Promise.all([
+      const [roleResult, displayNameById, teamResult] = await Promise.all([
         ids.length > 0 && accountLevel > 0
           ? selectForIds(ids, (chunk) => serviceClient.from("user_access_roles").select("user_id, role_id").in("user_id", chunk))
           : Promise.resolve({ data: [], error: null }),
         buildDisplayNameMap(serviceClient, creatorIds),
+        // Each person's teams, as team_administration's `person` read gives one person's: everyone listed here is
+        // someone that read would show the caller (all of Users, or only themselves).
+        ids.length > 0
+          ? selectForIds(ids, (chunk) => serviceClient.from("team_members").select("user_id, team_id, role, teams!inner(name)").in("user_id", chunk).order("id"))
+          : Promise.resolve({ data: [], error: null }),
       ]);
       if (roleResult.error) return internalError(request, roleResult.error);
+      if (teamResult.error) return internalError(request, teamResult.error, "teams");
+      const teamsById = teamsByPerson(teamResult.data ?? []);
 
-      // Last sign-in lives on the login, not the profile. listUsers pages at
-      // most 1,000 at a time.
+      // Last sign-in lives on the login, not the profile; asked for these people only.
       const lastSignInById = new Map<string, string>();
       // Never signed in and never confirmed: the invitation can be sent again.
       const invitePending = new Set<string>();
-      for (let page = 1; ; page++) {
-        const { data: users, error: usersError } = await serviceClient.auth.admin.listUsers({ page, perPage: 1000 });
-        if (usersError) return internalError(request, usersError, "last sign-in");
-        for (const u of users.users) {
-          if (u.last_sign_in_at) lastSignInById.set(u.id, u.last_sign_in_at);
-          else if (!u.email_confirmed_at) invitePending.add(u.id);
-        }
-        if (users.users.length < 1000) break;
+      const signIns = await selectForIds(ids, (chunk) => serviceClient.rpc("sign_ins_of", { p_users: chunk }).order("user_id"));
+      if (signIns.error) return internalError(request, signIns.error, "last sign-in");
+      for (const u of signIns.data) {
+        if (typeof u.last_sign_in_at === "string") lastSignInById.set(String(u.user_id), u.last_sign_in_at);
+        else if (u.confirmed !== true) invitePending.add(String(u.user_id));
       }
 
       const roleIdsByUser = new Map<string, string[]>();
@@ -166,6 +170,8 @@ Deno.serve((request) =>
             ? (displayNameById.get(p.created_by) ?? "Unknown")
             : "Unknown",
           invitePending: invitePending.has(String(p.id)),
+          // Their teams, by name; none for someone in no team yet.
+          teams: teamsById.get(String(p.id)) ?? [],
           // What documents and approvals need.
           phone: typeof p.phone === "string" ? p.phone : "",
           countryCode: typeof p.country_code === "string" ? p.country_code : "",
@@ -284,41 +290,47 @@ Deno.serve((request) =>
       const { data: taken } = await serviceClient.from("profiles").select("id").ilike("email", likeExact(email)).maybeSingle();
       if (taken) return jsonResponse({ error: "A person with that email already exists." }, request, 409);
 
-      const { data: invited, error: inviteError } = await serviceClient.auth.admin.inviteUserByEmail(email, {
-        data: { first_name: names.firstName, last_name: names.lastName, created_by: callerId },
-      });
-      if (inviteError) {
-        if (/already.*(registered|exists)/i.test(String(inviteError.message))) {
-          return jsonResponse({ error: "A login with that email already exists." }, request, 409);
-        }
-        const refused = inviteRefusal(inviteError);
-        if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
-        return internalError(request, inviteError);
-      }
-      const userId = typeof invited?.user?.id === "string" ? invited.user.id : "";
-      if (!userId) return internalError(request, new Error("Invite returned no user id."));
-
-      // Roles and details in one transaction, so a login is never left with no roles.
-      const { data: saved, error: saveError } = await serviceClient.rpc("save_person", {
-        p_user: userId,
-        p_profile: { ...extra, ...(expiresAt === undefined ? {} : { expires_at: expiresAt }) },
-        p_role_ids: roleIds,
-        p_actor: callerId,
-      });
-      // Not saved also when the new login has no profile to save to: it is taken back either way.
-      if (saveError || saved !== true) {
-        await serviceClient.auth.admin.deleteUser(userId);
-        if (isMissingReference(saveError)) return jsonResponse({ error: NO_SUCH_ROLE }, request, 400);
-        return internalError(request, saveError ?? new Error("The invited login has no profile."));
-      }
-      await logAdminEvent(serviceClient, {
+      // Their id is only known once the invitation has gone, so the line in the audit log has the name alone.
+      const event: AdminEventInput = {
         actor: callerId,
         action: "person_invited",
         targetKind: "person",
-        targetId: userId,
+        targetId: null,
         detail: { name: `${names.firstName} ${names.lastName}`, roleIds },
+      };
+      const failed = await auditedChange(serviceClient, request, event, async () => {
+        const { data: invited, error: inviteError } = await serviceClient.auth.admin.inviteUserByEmail(email, {
+          data: { first_name: names.firstName, last_name: names.lastName, created_by: callerId },
+        });
+        if (inviteError) {
+          if (/already.*(registered|exists)/i.test(String(inviteError.message))) {
+            return jsonResponse({ error: "A login with that email already exists." }, request, 409);
+          }
+          const refused = inviteRefusal(inviteError);
+          if (refused) return jsonResponse({ error: refused.error }, request, refused.status);
+          return internalError(request, inviteError);
+        }
+        const userId = typeof invited?.user?.id === "string" ? invited.user.id : "";
+        if (!userId) return internalError(request, new Error("Invite returned no user id."));
+
+        // Roles and details in one transaction, so a login is never left with no roles.
+        const { data: saved, error: saveError } = await serviceClient.rpc("save_person", {
+          p_user: userId,
+          p_profile: { ...extra, ...(expiresAt === undefined ? {} : { expires_at: expiresAt }) },
+          p_role_ids: roleIds,
+          p_actor: callerId,
+        });
+        // Not saved also when the new login has no profile to save to: it is taken back either way.
+        if (saveError || saved !== true) {
+          await serviceClient.auth.admin.deleteUser(userId);
+          if (isMissingReference(saveError)) return jsonResponse({ error: NO_SUCH_ROLE }, request, 400);
+          return internalError(request, saveError ?? new Error("The invited login has no profile."));
+        }
+        event.targetId = userId;
+        return null;
       });
-      return jsonResponse({ message: "Invite sent.", id: userId }, request);
+      if (failed) return failed;
+      return jsonResponse({ message: "Invite sent.", id: event.targetId }, request);
     }
 
     // Names and working details on any Users write; roles, expiry and
@@ -422,23 +434,29 @@ Deno.serve((request) =>
       }
       const missing = await noSuchPerson();
       if (missing) return missing;
-      const { error: banError } = await serviceClient.auth.admin.updateUserById(personId, {
-        ban_duration: isDisabled ? "876600h" : "none",
-      });
-      if (banError) return internalError(request, banError);
-      const { error } = await serviceClient
-        .from("profiles")
-        .update(isDisabled
-          ? { status: "disabled", updated_by: callerId }
-          : { status: "active", expires_at: null, updated_by: callerId })
-        .eq("id", personId);
-      if (error) return internalError(request, error);
-      await logAdminEvent(serviceClient, {
+      const failed = await auditedChange(serviceClient, request, {
         actor: callerId,
         action: isDisabled ? "person_disabled" : "person_enabled",
         targetKind: "person",
         targetId: personId,
+      }, async () => {
+        const { error: banError } = await serviceClient.auth.admin.updateUserById(personId, {
+          ban_duration: isDisabled ? "876600h" : "none",
+        });
+        if (banError) return internalError(request, banError);
+        const { error } = await serviceClient
+          .from("profiles")
+          .update(isDisabled
+            ? { status: "disabled", updated_by: callerId }
+            : { status: "active", expires_at: null, updated_by: callerId })
+          .eq("id", personId);
+        if (error) return internalError(request, error);
+        if (!isDisabled) return null;
+        // Their sessions and assistants are ended, not left asleep: enabled again, a stolen one would wake up too.
+        const { error: endError } = await serviceClient.rpc("end_person_access", { p_user: personId });
+        return endError ? internalError(request, endError, "end sessions") : null;
       });
+      if (failed) return failed;
       return jsonResponse({ message: isDisabled ? "Person disabled." : "Person enabled." }, request);
     }
 
@@ -475,18 +493,20 @@ Deno.serve((request) =>
       const { data: userData, error: getErr } = await serviceClient.auth.admin.getUserById(personId);
       if (getErr) return internalError(request, getErr);
       const factors = (userData?.user?.factors ?? []) as Array<{ id: string }>;
-      for (const factor of factors) {
-        const { error: factorErr } = await serviceClient.auth.admin.mfa.deleteFactor({ id: factor.id, userId: personId });
-        if (factorErr) return internalError(request, factorErr);
-      }
-      // The admin API only lists verified factors; a leftover unverified one would
-      // block re-enrolment with a friendly-name clash.
-      const { error: purgeErr } = await serviceClient.rpc("purge_unverified_mfa_factors", { target_user: personId });
-      if (purgeErr) return internalError(request, purgeErr);
-      // A session opened with the old authenticator would go on working, so they are all ended.
-      const { error: sessionErr } = await serviceClient.rpc("end_sessions", { p_user: personId });
-      if (sessionErr) return internalError(request, sessionErr, "end sessions");
-      await logAdminEvent(serviceClient, { actor: callerId, action: "person_mfa_reset", targetKind: "person", targetId: personId });
+      const failed = await auditedChange(serviceClient, request, { actor: callerId, action: "person_mfa_reset", targetKind: "person", targetId: personId }, async () => {
+        for (const factor of factors) {
+          const { error: factorErr } = await serviceClient.auth.admin.mfa.deleteFactor({ id: factor.id, userId: personId });
+          if (factorErr) return internalError(request, factorErr);
+        }
+        // The admin API only lists verified factors; a leftover unverified one would
+        // block re-enrolment with a friendly-name clash.
+        const { error: purgeErr } = await serviceClient.rpc("purge_unverified_mfa_factors", { target_user: personId });
+        if (purgeErr) return internalError(request, purgeErr);
+        // A session opened with the old authenticator would go on working, so they are all ended.
+        const { error: sessionErr } = await serviceClient.rpc("end_sessions", { p_user: personId });
+        return sessionErr ? internalError(request, sessionErr, "end sessions") : null;
+      });
+      if (failed) return failed;
       return jsonResponse({ message: "MFA reset. They are signed out everywhere and will register an authenticator when they next sign in." }, request);
     }
 
@@ -508,20 +528,20 @@ Deno.serve((request) =>
       if (worked === true) return jsonResponse({ error: KEPT_RECORDS_ERROR }, request, 409);
       // Read before it goes: the history keeps the name, since the profile won't.
       const { data: leaving } = await serviceClient.from("profiles").select("full_name").eq("id", personId).maybeSingle();
-      const { error } = await serviceClient.auth.admin.deleteUser(personId);
-      if (error) {
-        if (/foreign key|violates|database error|unexpected failure/i.test(String(error.message))) {
-          return jsonResponse({ error: KEPT_RECORDS_ERROR }, request, 409);
-        }
-        return internalError(request, error);
-      }
-      await logAdminEvent(serviceClient, {
+      const failed = await auditedChange(serviceClient, request, {
         actor: callerId,
         action: "person_deleted",
         targetKind: "person",
         targetId: personId,
         detail: { name: leaving?.full_name ?? null },
+      }, async () => {
+        const { error } = await serviceClient.auth.admin.deleteUser(personId);
+        if (!error) return null;
+        return /foreign key|violates|database error|unexpected failure/i.test(String(error.message))
+          ? jsonResponse({ error: KEPT_RECORDS_ERROR }, request, 409)
+          : internalError(request, error);
       });
+      if (failed) return failed;
       return jsonResponse({ message: "Person deleted." }, request);
     }
 

@@ -17,7 +17,7 @@ import { engagementsFor, placeFor, placesFor, teamParam } from "../_shared/docum
 import { placeRefusal } from "../_shared/document-access.ts";
 import { logAdminEvent } from "../_shared/admin-events.ts";
 import { engagementDocumentConfig, getEngagement, recordPlaceError, type RecordContext } from "../_shared/record-documents.ts";
-import { selectAllRows } from "../_shared/paging.ts";
+import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { handleDeleteDocument as sharedDeleteDocument, handleDocumentUploadUrl as sharedDocumentUploadUrl, handleDocumentUploadUrls as sharedDocumentUploadUrls, handleRegisterDocuments as sharedRegisterDocuments, handlePurgeDocument as sharedPurgeDocument, handleRegisterDocument as sharedRegisterDocument, handleRestoreDocument as sharedRestoreDocument, handleUpdateDocument as sharedUpdateDocument } from "../_shared/document-handlers.ts";
 import { callerLevel, type AccessAction } from "../_shared/permissions.ts";
 import { isLiveEntityOf } from "../_shared/legal-entities.ts";
@@ -148,7 +148,8 @@ export async function handleListEngagements(ctx: RecordContext, request: Request
   }
 
   // Each engagement's owners: the people who may read its audit log.
-  const owned = await selectAllRows(() => serviceClient.from("engagement_owners").select("engagement_id, profile_id").order("engagement_id").order("profile_id"));
+  const owned = await selectForIds(engagements.map((e) => String(e.id)), (chunk) =>
+    serviceClient.from("engagement_owners").select("engagement_id, profile_id").in("engagement_id", chunk).order("engagement_id").order("profile_id"));
   if (owned.error) return internalError(request, owned.error, "engagement owners");
   const ownerIds = new Map<string, string[]>();
   for (const o of owned.data) ownerIds.set(String(o.engagement_id), [...(ownerIds.get(String(o.engagement_id)) ?? []), String(o.profile_id)]);

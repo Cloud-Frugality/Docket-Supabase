@@ -50,6 +50,10 @@ const FIELDS: Record<string, FieldRule> = {
   keeping: { kind: "choice", values: ["held", "retained", "due"] },
   window: { kind: "choice", values: ["in_force", "expiring", "expired"] },
   created: { kind: "date" },
+  // When the latest version was sent for approval, when the file last changed, and the day it is retained until.
+  submitted: { kind: "date" },
+  modified: { kind: "date" },
+  retainUntil: { kind: "date" },
 };
 
 export interface FindCondition {

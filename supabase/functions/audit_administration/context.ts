@@ -7,6 +7,8 @@ import { type CallerTeams } from "../_shared/permissions.ts";
 import {
   entryOf, parseAuditFilters, parseScope, scopeRefusal, type AuditCursor, type AuditFilters, type AuditLine, type AuditReader, type AuditScope, type PlaceNames,
 } from "../_shared/audit-rules.ts";
+import { itemNow, type ItemNow } from "../_shared/dashboard-rules.ts";
+import { isUuid } from "../_shared/validation.ts";
 
 // The audit log's function: what every handler is given, and how a scope is checked and its lines are read.
 
@@ -128,4 +130,36 @@ export async function toLines(serviceClient: ServiceClient, rows: readonly Row[]
   ]);
   const names: PlaceNames = { teams, clients, engagements, boards };
   return rows.map((row) => entryOf(row, names));
+}
+
+/**
+ * Lines with where each one's item is now (`item`: a file's record and folder, a card's board, or `gone`), so the
+ * app can go to it from an opened line. Ids only: what the caller may open is checked when they open it. Throws
+ * on a read error.
+ */
+export async function withItems(serviceClient: ServiceClient, lines: readonly AuditLine[]): Promise<(AuditLine & { item: ItemNow | null })[]> {
+  // Only ids that are ids: an odd one in an imported line would make the whole read fail.
+  const ids = (kind: string) => [...new Set(lines.filter((l) => l.targetKind === kind && isUuid(l.targetId)).map((l) => l.targetId as string))];
+  const read = async (kind: string, table: string, columns: string): Promise<Map<string, Row>> => {
+    const wanted = ids(kind);
+    if (wanted.length === 0) return new Map();
+    const { data, error } = await selectForIds(wanted, (chunk) => serviceClient.from(table).select(columns).in("id", chunk).order("id"));
+    if (error) throw error;
+    return new Map((data as Row[]).map((r) => [String(r.id), r]));
+  };
+  const [files, cards, clients, engagements] = await Promise.all([
+    read("file", "files", "id, family_id, client_id, engagement_id, folder_id, archived_at"),
+    read("card", "board_cards", "id, board_id, archived_at, boards(archived_at)"),
+    read("client", "clients", "id, archived_at"),
+    read("engagement", "engagements", "id, archived_at"),
+  ]);
+  const found: Record<string, Map<string, Row>> = { file: files, card: cards, client: clients, engagement: engagements };
+  return lines.map((line) => {
+    if (!found[line.targetKind] || !isUuid(line.targetId)) return { ...line, item: null };
+    const row = found[line.targetKind].get(line.targetId);
+    // A card's board that has been archived takes the card with it.
+    const board = (row?.boards ?? null) as { archived_at?: unknown } | null;
+    const shaped = row && line.targetKind === "card" ? { ...row, board_archived: board?.archived_at != null } : row;
+    return { ...line, item: itemNow(line.targetKind, shaped) };
+  });
 }

@@ -52,6 +52,14 @@ export function takeHeavyReadToken(serviceClient: Pick<ServiceClient, "rpc">, ca
   return takeRateLimitToken(serviceClient, `read:${callerId}`, 60, 2);
 }
 
+/** The most crash reports one person's Docket may send in a day: enough to see what is wrong, not to bury everyone else's. */
+export const CRASHES_A_DAY = 100;
+
+/** One token for anything an assistant reads: a burst of 60, then 1 a second, apart from the person's own reads. */
+export function takeAssistantReadToken(serviceClient: Pick<ServiceClient, "rpc">, callerId: string): Promise<boolean> {
+  return takeRateLimitToken(serviceClient, `assistant-read:${callerId}`, 60, 1);
+}
+
 /**
  * One token for a bulk upload request (up to 100 files each), apart from the
  * one-at-a-time changes: a burst of 20, then 1 a second.

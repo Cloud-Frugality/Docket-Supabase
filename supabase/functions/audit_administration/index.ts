@@ -3,7 +3,7 @@ import { withAuthorizedCaller } from "../_shared/serve.ts";
 import { RATE_LIMIT_RESPONSE, takeHeavyReadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { callerTeams } from "../_shared/permissions.ts";
 import { loadReader, type AuditContext } from "./context.ts";
-import { readAuditors, readItem, readLog, readPeople, readScopes } from "./reads.ts";
+import { readAuditors, readCardList, readDashboard, readItem, readLog, readPeople, readScopes } from "./reads.ts";
 import { exportLog, setAuditors } from "./changes.ts";
 
 // The audit log: the entry. The log is not an access-role entity. Anyone reads the lines of a file or a
@@ -19,6 +19,8 @@ const READS: Record<string, (ctx: AuditContext, params: URLSearchParams) => Prom
   item: readItem,
   people: readPeople,
   auditors: readAuditors,
+  dashboard: readDashboard,
+  card_list: readCardList,
 };
 
 // One table binds each change to its handler; each checks who may.
@@ -42,8 +44,8 @@ Deno.serve((request) =>
       const params = new URL(request.url).searchParams;
       const action = params.get("action") ?? "";
       if (!Object.hasOwn(READS, action)) return jsonResponse({ error: `Unknown action: ${action}` }, request, 400);
-      // A search walks the log, so it takes a token from the caller's read bucket.
-      if (action === "log" && !(await takeHeavyReadToken(serviceClient, callerId))) {
+      // A search and the dashboard walk the log, so it takes a token from the caller's read bucket.
+      if ((action === "log" || action === "dashboard" || action === "card_list") && !(await takeHeavyReadToken(serviceClient, callerId))) {
         return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
       }
       return READS[action]({ request, serviceClient, callerId, teams, reader, payload: {} }, params);

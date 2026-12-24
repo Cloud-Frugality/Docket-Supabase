@@ -188,7 +188,7 @@ export async function handleApproval(reader: Reader, request: Request, params: U
     callerLevel(serviceClient, callerId, ENTITY, "write"),
     callerLevel(serviceClient, callerId, ENTITY, "delete"),
     orgToday(serviceClient),
-    serviceClient.from("document_approvals").select("profile_id").eq("record", record).eq("document_id", documentId),
+    serviceClient.from("document_approvals").select("profile_id, approved_at").eq("record", record).eq("document_id", documentId),
     placeHold(serviceClient, record, String(row.record_id)),
     // A hold and retention are the file's: held if any version is, retained until the latest day any version is.
     serviceClient.from("files").select("on_hold, retain_until").eq("id", String(row.family_id)).maybeSingle(),
@@ -214,11 +214,24 @@ export async function handleApproval(reader: Reader, request: Request, params: U
     return jsonResponse({ error: "Document not found." }, request, 404);
   }
 
+  // With nobody to ask it falls to the global admins, so they are who is named.
+  let globalAdmins: string[] = [];
+  if ((routing && routing.pool.length === 0) || (sendsTo && sendsTo.pool.length === 0)) {
+    const admins = await serviceClient.rpc("global_admin_ids");
+    if (admins.error) return internalError(request, admins.error, "read global admins");
+    globalAdmins = ((admins.data ?? []) as unknown[]).map((a) => String(a && typeof a === "object" ? Object.values(a)[0] : a));
+  }
+  const poolOf = (pool: readonly string[]) => (pool.length > 0 ? pool : globalAdmins);
+  // Why they are the approvers, in the app's words.
+  const asOf = (r: Routing) => (r.pool.length === 0 ? "Global Admin" : r.via === "group" ? `${r.groupName} Group` : r.via === "default" ? "Default Approver" : "Team Admin");
   const approvedIds = ((given.data ?? []) as Row[]).map((a) => String(a.profile_id));
+  // When each approval was given, for the list of who a waiting file is with.
+  const approvedAt = new Map(((given.data ?? []) as Row[]).map((a) => [String(a.profile_id), typeof a.approved_at === "string" ? a.approved_at : null]));
   const names = await buildDisplayNameMap(serviceClient, new Set([
     ...PEOPLE_COLUMNS.map((c) => row[c]).filter((id): id is string => typeof id === "string"),
     ...(routing?.pool ?? []),
     ...(sendsTo?.pool ?? []),
+    ...globalAdmins,
     ...approvedIds,
     ...(standing?.givesFor ? [standing.givesFor] : []),
   ]));
@@ -249,17 +262,26 @@ export async function handleApproval(reader: Reader, request: Request, params: U
       // default approvers) and the people who can approve it.
       approverGroupName: routing?.groupName ?? null,
       requiresAll: routing?.requiresAll === true,
-      approvers: (routing?.pool ?? [])
-        .map((id) => ({ name: names.get(id) ?? "Unknown", approved: routing?.requiresAll === true && routing.approvedIds.includes(id) }))
+      approversAs: routing ? asOf(routing) : null,
+      approvers: (routing ? poolOf(routing.pool) : [])
+        .map((id) => {
+          const approved = routing?.requiresAll === true && routing.approvedIds.includes(id);
+          return { name: names.get(id) ?? "Unknown", approved, approvedAtUtc: approved ? (approvedAt.get(id) ?? null) : null };
+        })
         .sort(byName),
       // The approvals a settled file gathered, where everyone was asked.
       approvedByNames: row.approval_state === "approved" ? approvedIds.map((id) => names.get(id) ?? "Unknown").sort() : [],
+      // The same, each with when it was given.
+      approvedBy: row.approval_state === "approved"
+        ? approvedIds.map((id) => ({ name: names.get(id) ?? "Unknown", approved: true, approvedAtUtc: approvedAt.get(id) ?? null })).sort(byName)
+        : [],
       // Before it is sent: the group its rule names (null for the team's default approvers), whether all of
-      // them must approve, and who they are. An empty list means it would fall to the global admins.
+      // them must approve, and who they are: the global admins, named, when there is nobody else to ask.
       sendsTo: sendsTo === null ? null : {
         approverGroupName: sendsTo.groupName,
         requiresAll: sendsTo.requiresAll,
-        approvers: sendsTo.pool.map((id) => names.get(id) ?? "Unknown").sort(),
+        approversAs: asOf(sendsTo),
+        approvers: poolOf(sendsTo.pool).map((id) => names.get(id) ?? "Unknown").sort(),
       },
       // Approve gives one approval; for the group settles it without the rest.
       canApprove: waitsOn(standing),

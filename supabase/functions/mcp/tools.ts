@@ -6,7 +6,7 @@
 
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { callerTeams, LEVEL_OWN, requirePermission } from "../_shared/permissions.ts";
-import { DOWNLOADS_AN_HOUR, RATE_LIMIT_RESPONSE, takeDownloadToken, takeHeavyReadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
+import { DOWNLOADS_AN_HOUR, RATE_LIMIT_RESPONSE, takeAssistantReadToken, takeDownloadToken, takeHeavyReadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { downloadCeilingReached, logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
 import { clientsFor, engagementsFor, folderPaths, loadReach, placeFor, registerFor } from "../_shared/document-access-load.ts";
 import { ENTITY, handleMoveDocument, handleRenameDocument, type MutationContext } from "../_shared/document-actions.ts";
@@ -25,6 +25,8 @@ import {
   answersByKey, auditEntry, cardLink, cardsMatching, changesSomething, fileLink, imageType, matchPeople, MAX_IMAGE_BYTES, parseToolArgs, pickAllByName,
   pickByName, requiredAnswersRefusal, requiredFieldsRefusal, stagesAfter, textPart, toBase64, uploadBytes, type AuditLineIn, type Person, type Stage,
   type ToolArgs,
+  asContent,
+  CONTENT_NOTE,
 } from "../_shared/mcp-tools.ts";
 import { errorResult, imageResult, textResult, type ToolResult } from "../_shared/mcp-protocol.ts";
 import type { Reader } from "../document_administration/reading.ts";
@@ -337,7 +339,7 @@ async function readFile(ctx: ToolContext, args: ToolArgs): Promise<ToolResult> {
     ? ""
     : `\nCharacters ${offset.toLocaleString("en-GB")} to ${to.toLocaleString("en-GB")} of ${part.total.toLocaleString("en-GB")}.`;
   const next = part.next === null ? "" : `\n\n[${(part.total - to).toLocaleString("en-GB")} more characters. Call read_file again with offset ${part.next} for the next part.]`;
-  return textResult(`${head}${where}\n\n${part.text}${next}`);
+  return textResult(`${head}${where}\n\n${asContent(part.text, crypto.randomUUID().slice(0, 8))}${next}`);
 }
 
 // ---------------------------------------------------------------- places
@@ -1000,6 +1002,7 @@ async function getCard(ctx: ToolContext, args: ToolArgs): Promise<ToolResult> {
   const labelIds = (card.labelIds ?? []) as string[];
   const comments = ((card.comments ?? []) as Row[]).slice(-15);
   return json({
+    note: CONTENT_NOTE,
     ...cardOf({ ...card, boardName: boardRow?.name ?? "", columnName: stages.find((s) => s.id === card.columnId)?.name ?? "" }),
     stages: stages.map((s) => s.name),
     boardLabels: labels.map((l) => l.name),
@@ -1275,23 +1278,10 @@ async function createBoard(ctx: ToolContext, args: ToolArgs): Promise<ToolResult
 async function updateBoard(ctx: ToolContext, args: ToolArgs): Promise<ToolResult> {
   const board = await boardFor(ctx, args.boardId, "manage");
   if (isResult(board)) return board;
-  const payload: Row = { id: board.id };
-  if (args.name) payload.name = args.name;
-  if (args.unlink) {
-    payload.clientId = null;
-    payload.engagementId = null;
-  } else {
-    if (args.clientId) payload.clientId = args.clientId;
-    if (args.engagementId) payload.engagementId = args.engagementId;
-  }
-  const body = await boardChange(ctx, "update_board", payload, "save the board");
+  const body = await boardChange(ctx, "update_board", { id: board.id, name: args.name }, "save the board");
   if (isResult(body)) return body;
-  const what = [
-    args.name && args.name !== board.name ? `renamed it from "${board.name}"` : "",
-    args.unlink ? "tied it to no client or engagement" : args.clientId || args.engagementId ? "tied it to another client or engagement" : "",
-  ].filter(Boolean);
-  await changed(ctx, "board", board.id, String(args.name ?? board.name), `Changed the board: ${what.join(", ") || "saved it as it was"}.`);
-  return json({ boardId: board.id, name: args.name ?? board.name, saved: true });
+  await changed(ctx, "board", board.id, String(args.name), args.name !== board.name ? `Changed the board: renamed it from "${board.name}".` : "Saved the board as it was.");
+  return json({ boardId: board.id, name: args.name, saved: true });
 }
 
 /** A board's stages as they stand, for the person who manages it. */
@@ -1542,7 +1532,11 @@ export async function runTool(ctx: ToolContext, name: string, raw: Record<string
   const parsed = parseToolArgs(name, raw, ctx.abilities);
   if (!parsed.ok) return errorResult(parsed.error);
   // Changes take a token from a bucket of their own, as the functions' changes do.
-  if (changesSomething(name) && !(await takeRateLimitToken(ctx.serviceClient, `assistant:${ctx.callerId}`, 20, 0.5))) return TOO_MANY;
+  // So does everything read, or a runaway assistant could ask without end.
+  const within = changesSomething(name)
+    ? await takeRateLimitToken(ctx.serviceClient, `assistant:${ctx.callerId}`, 20, 0.5)
+    : await takeAssistantReadToken(ctx.serviceClient, ctx.callerId);
+  if (!within) return TOO_MANY;
   try {
     return await RUNS[name](ctx, parsed.args);
   } catch (error) {

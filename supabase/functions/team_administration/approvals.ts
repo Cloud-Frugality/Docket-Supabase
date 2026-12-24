@@ -7,6 +7,7 @@ import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { idList } from "../_shared/list-links.ts";
 import { draftRuleRight, parseGroupName, RULE_SCOPES, type RuleScope } from "../_shared/file-approval.ts";
 import { canManageMembers } from "../_shared/team-rules.ts";
+import { recorded } from "./recorded.ts";
 import { SETTING, mayManage, roleInTeam, type TeamContext } from "./context.ts";
 
 // Approver groups and approval rules.
@@ -176,7 +177,7 @@ const GROUPS_ONLY = (teamId: string | null) =>
     : "Only a team admin or a global admin can change this team's approver groups.";
 
 export const saveApproverGroup = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, callerId, payload, history } = ctx;
+  const { request, serviceClient, callerId, payload } = ctx;
   const teamId = payload.teamId === undefined || payload.teamId === null || payload.teamId === "" ? null : payload.teamId;
   if (teamId !== null && !isUuid(teamId)) return jsonResponse({ error: "A valid team id is required." }, request, 400);
   if (!(await mayKeepGroups(ctx, teamId, "write"))) return jsonResponse({ error: GROUPS_ONLY(teamId) }, request, 403);
@@ -186,38 +187,52 @@ export const saveApproverGroup = async (ctx: TeamContext): Promise<Response> => 
   if (!parsed.ok) return jsonResponse({ error: parsed.error }, request, 400);
   const memberIds = idList(payload.memberIds);
   if (!memberIds) return jsonResponse({ error: "Members must be a list." }, request, 400);
+  // A group approves files and can be given boards, so keeping the organisation's groups must not be a way
+  // into them: only a global admin adds themselves. One already in it may stay.
+  if (teamId === null && !ctx.globalAdmin && memberIds.includes(callerId)) {
+    const { data: already, error: memberError } = await serviceClient
+      .from("approver_group_members").select("group_id").eq("group_id", groupId ?? "00000000-0000-0000-0000-000000000000").eq("profile_id", callerId).maybeSingle();
+    if (memberError) return internalError(request, memberError, "group members read");
+    if (!already) return jsonResponse({ error: "You can't add yourself to a group. Ask a global admin to do it." }, request, 403);
+  }
   const people = await selectForIds(memberIds, (chunk) =>
     serviceClient.from("profiles").select("id").in("id", chunk).eq("status", "active").order("id")
   );
   if (people.error) return internalError(request, people.error, "group members lookup");
   if (people.data.length !== memberIds.length) return jsonResponse({ error: "Every member must be an active person." }, request, 400);
-  const { data, error } = await serviceClient.rpc("save_approver_group", {
-    p_group_id: groupId,
-    p_team_id: teamId,
-    p_name: parsed.name,
-    p_requires_all: payload.requiresAll === true,
-    p_member_ids: memberIds,
-    p_actor: callerId,
-  });
-  if (error) {
-    if (isUniqueViolation(error)) return jsonResponse({ error: "A group with that name already exists." }, request, 409);
-    if (error.code === "23503") return jsonResponse({ error: "That team no longer exists." }, request, 400);
-    return internalError(request, error, "approver group save");
-  }
-  if (!data) return jsonResponse({ error: "Group not found." }, request, 404);
-  await history({
+  let savedId: string | null = null;
+  const failed = await recorded(ctx, {
     action: "approver_group_saved",
     targetKind: "approver_group",
-    targetId: data,
+    targetId: groupId,
     teamId,
     detail: { name: parsed.name, requiresAll: payload.requiresAll === true, memberIds },
+  }, async (event) => {
+    const { data, error } = await serviceClient.rpc("save_approver_group", {
+      p_group_id: groupId,
+      p_team_id: teamId,
+      p_name: parsed.name,
+      p_requires_all: payload.requiresAll === true,
+      p_member_ids: memberIds,
+      p_actor: callerId,
+    });
+    if (error) {
+      if (isUniqueViolation(error)) return jsonResponse({ error: "A group with that name already exists." }, request, 409);
+      if (error.code === "23503") return jsonResponse({ error: "That team no longer exists." }, request, 400);
+      return internalError(request, error, "approver group save");
+    }
+    if (!data) return jsonResponse({ error: "Group not found." }, request, 404);
+    // A new group's id is only known now.
+    event.targetId = savedId = String(data);
+    return null;
   });
-  return jsonResponse({ message: "Group saved.", id: data }, request);
+  if (failed) return failed;
+  return jsonResponse({ message: "Group saved.", id: savedId }, request);
 };
 
 // Its rules go with it, and their categories fall back to the default approvers.
 export const deleteApproverGroup = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, payload, history } = ctx;
+  const { request, serviceClient, payload } = ctx;
   const groupId = payload.groupId;
   if (!isUuid(groupId)) return jsonResponse({ error: "Invalid group id." }, request, 400);
   const { data: group, error: readErr } = await serviceClient.from("approver_groups").select("id, team_id, name").eq("id", groupId).maybeSingle();
@@ -225,9 +240,11 @@ export const deleteApproverGroup = async (ctx: TeamContext): Promise<Response> =
   if (!group) return jsonResponse({ error: "Group not found." }, request, 404);
   const teamId = typeof group.team_id === "string" ? group.team_id : null;
   if (!(await mayKeepGroups(ctx, teamId, "delete"))) return jsonResponse({ error: GROUPS_ONLY(teamId) }, request, 403);
-  const { error } = await serviceClient.from("approver_groups").delete().eq("id", groupId);
-  if (error) return internalError(request, error, "approver group delete");
-  await history({ action: "approver_group_deleted", targetKind: "approver_group", targetId: groupId, teamId, detail: { name: group.name } });
+  const failed = await recorded(ctx, { action: "approver_group_deleted", targetKind: "approver_group", targetId: groupId, teamId, detail: { name: group.name } }, async () => {
+    const { error } = await serviceClient.from("approver_groups").delete().eq("id", groupId);
+    return error ? internalError(request, error, "approver group delete") : null;
+  });
+  if (failed) return failed;
   return jsonResponse({ message: "Group deleted." }, request);
 };
 

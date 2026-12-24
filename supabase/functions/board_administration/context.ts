@@ -8,6 +8,7 @@ import { selectForIds } from "../_shared/paging.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { clientsFor, engagementsFor } from "../_shared/document-access-load.ts";
 import { callerTeams } from "../_shared/permissions.ts";
+import { stageFacts, type StageFacts } from "../_shared/card-status.ts";
 import {
   ARCHIVED_BOARD, ARCHIVED_CARD, boardLevel, homeSeen, levelRefusal, reaches, storedFieldRules, type AccessEntry, type AccessKind, type BoardCaller,
   type BoardLevel, type FieldRules,
@@ -220,6 +221,20 @@ export async function codeOf(ctx: BoardContext, table: "board_cards" | "boards",
 export async function columnNames(ctx: BoardContext, ids: readonly string[]): Promise<Map<string, string>> {
   const { data } = await ctx.serviceClient.from("board_columns").select("id, name").in("id", [...new Set(ids)]);
   return new Map(((data ?? []) as Row[]).map((c) => [String(c.id), String(c.name)]));
+}
+
+/** A stage as a move needs it: its name, and whether it is the Done one and its board's first. */
+export type Stage = StageFacts & { name: string };
+
+/**
+ * The stages of these boards, by id: each one's name, and whether it is the Done one and its board's first,
+ * for a move's status and its line. A failure reads as no stages, which a move's status reads as no change.
+ */
+export async function stagesOf(ctx: BoardContext, boardIds: readonly string[]): Promise<Map<string, Stage>> {
+  const { data } = await ctx.serviceClient.from("board_columns").select("id, board_id, name, pos, done").in("board_id", [...new Set(boardIds)]);
+  const rows = (data ?? []) as Row[];
+  const facts = stageFacts(rows.map((c) => ({ id: String(c.id), board_id: String(c.board_id), pos: Number(c.pos), done: c.done === true })));
+  return new Map(rows.map((c) => [String(c.id), { name: String(c.name), done: c.done === true, first: facts.get(String(c.id))?.first ?? false }]));
 }
 
 /** A card was changed: who by and when. What happened has happened, so a failure here is only logged. */

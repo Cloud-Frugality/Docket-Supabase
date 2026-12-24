@@ -8,6 +8,7 @@ import { isUuid } from "../_shared/validation.ts";
 import { isPastTheEnd } from "../_shared/paging.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { inspectionRefusal } from "../_shared/document-rules.ts";
+import { removedFileReadable } from "../_shared/document-handlers.ts";
 import { listJobs, readJob } from "../_shared/job-store.ts";
 import { disposalTeams } from "../_shared/document-disposal.ts";
 import { pathInReach } from "../_shared/document-access.ts";
@@ -64,6 +65,13 @@ export async function handleUrl(reader: Reader, request: Request, params: URLSea
     (readLevel >= LEVEL_ALL || row.file_uploaded_by === callerId || pathInReach(row.path, reader.reach) ||
       (await standingOn(serviceClient, callerId, row))?.right.ok === true);
   if (!row || !visible) return jsonResponse({ error: "Document not found." }, request, 404);
+  try {
+    if (row.archived_at && !(await removedFileReadable(serviceClient, callerId, readLevel, row.family_id, [row.uploaded_by, row.file_uploaded_by]))) {
+      return jsonResponse({ error: "Document not found." }, request, 404);
+    }
+  } catch (removedError) {
+    return internalError(request, removedError, "read document state");
+  }
   const unchecked = inspectionRefusal(row.inspection, row.inspection_note);
   if (unchecked) return jsonResponse({ error: unchecked }, request, 409);
 
@@ -120,6 +128,55 @@ export async function handleHistory(reader: Reader, request: Request, params: UR
       detail: r.detail ?? null,
       atUtc: r.created_at,
     })),
+  }, request);
+}
+
+/**
+ * GET ?action=facts&record=&familyId=: when one file was made, last changed and last looked at, for its
+ * properties: created is its first version's upload, modified the latest of any version's upload or change
+ * of details, and last accessed the latest time anyone opened, downloaded or previewed it, from the audit log.
+ */
+export async function handleFacts(reader: Reader, request: Request, params: URLSearchParams) {
+  const { serviceClient } = reader;
+  const record = params.get("record") ?? "";
+  const familyId = params.get("familyId") ?? "";
+  if (!isRegister(record) || !isUuid(familyId)) return jsonResponse({ error: "Invalid document." }, request, 400);
+  // Only for a file the caller can see.
+  const { data, error } = await registerFor(serviceClient, reader.callerId, "version, created_at, uploaded_by, updated_at, updated_by", undefined, reader.own)
+    .eq("record", record).eq("family_id", familyId).order("version", { ascending: true });
+  if (error) return internalError(request, error, "read document");
+  const versions = (data ?? []) as Row[];
+  if (versions.length === 0) return jsonResponse({ error: "Document not found." }, request, 404);
+
+  const { data: seen, error: seenError } = await serviceClient
+    .from("audit_log")
+    .select("at, actor, actor_name")
+    .eq("target_kind", "file")
+    .eq("target_id", familyId)
+    .in("action", ["opened", "viewed"])
+    .order("at", { ascending: false })
+    .limit(1);
+  if (seenError) return internalError(request, seenError, "document facts");
+  const last = ((seen ?? []) as Row[])[0];
+
+  // The latest thing done to any version: its upload, or a change to its details.
+  let modified = { at: String(versions[0].created_at), by: versions[0].uploaded_by };
+  for (const v of versions) {
+    for (const [at, by] of [[v.created_at, v.uploaded_by], [v.updated_at, v.updated_by ?? v.uploaded_by]]) {
+      if (typeof at === "string" && Date.parse(at) > Date.parse(modified.at)) modified = { at, by };
+    }
+  }
+  const ids = [versions[0].uploaded_by, modified.by, last?.actor].filter((id): id is string => typeof id === "string");
+  const names = await buildDisplayNameMap(serviceClient, new Set(ids));
+  const nameOf = (id: unknown) => (typeof id === "string" ? (names.get(id) ?? "Unknown") : null);
+  return jsonResponse({
+    createdAtUtc: versions[0].created_at,
+    createdByDisplayName: nameOf(versions[0].uploaded_by),
+    modifiedAtUtc: modified.at,
+    modifiedByDisplayName: nameOf(modified.by),
+    lastAccessedAtUtc: last?.at ?? null,
+    // Their name as it was then, when they have since gone.
+    lastAccessedByDisplayName: last ? (nameOf(last.actor) ?? (typeof last.actor_name === "string" ? last.actor_name : null)) : null,
   }, request);
 }
 

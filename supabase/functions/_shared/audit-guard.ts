@@ -4,6 +4,7 @@
 import { jsonResponse } from "./http.ts";
 import type { ServiceClient } from "./service-client.ts";
 import { failedOf, writeAudit, type AuditEntry } from "./audit.ts";
+import { adminEntry, logAdminEvent, type AdminEventInput } from "./admin-events.ts";
 
 export const NOT_RECORDED = "This could not be recorded in the audit log, so it was not done. Please try again.";
 
@@ -31,5 +32,21 @@ export async function audited<A extends string>(
     const body = await failed.clone().json().catch(() => null);
     await fail(typeof body?.error === "string" ? body.error : `status ${failed.status}`);
   }
+  return failed;
+}
+
+/**
+ * An admin change that must be recorded first: its line goes in the audit log, the change is made, and then
+ * the admin history gets its own. `act` may fill in what is only known afterwards (a new row's id) on the
+ * event it was given. Returns as audited does.
+ */
+export async function auditedChange(
+  serviceClient: Pick<ServiceClient, "from" | "rpc">,
+  request: Request,
+  event: AdminEventInput,
+  act: () => Promise<Response | null>,
+): Promise<Response | null> {
+  const failed = await audited(serviceClient, request, adminEntry(event), act);
+  if (!failed) await logAdminEvent(serviceClient, { ...event, audited: true });
   return failed;
 }

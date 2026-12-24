@@ -16,7 +16,8 @@ import { audited } from "../_shared/audit-guard.ts";
 import {
   cardCreatedText, checkAddedText, checkChangeText, commentDeletedText, commentEditedText, editedParts, listChange, listChangeText, roleChanges, roleChangeText,
 } from "../_shared/board-audit.ts";
-import { BOARD_COLUMNS, boardPeople, cardEntry, codeOf, columnNames, loadBoard, loadCard, touchCard, withLevels, type Board, type BoardContext, type Row } from "./context.ts";
+import { BOARD_COLUMNS, boardPeople, cardEntry, codeOf, columnNames, loadBoard, loadCard, stagesOf, touchCard, withLevels, type Board, type BoardContext, type Row, type Stage } from "./context.ts";
+import { statusAfterMove, statusMovedText } from "../_shared/card-status.ts";
 import { cardFiles, filesToLink } from "./files.ts";
 
 // Cards: reading them, and adding, changing, moving, archiving and deleting one, its checklist and its comments.
@@ -309,18 +310,11 @@ export async function readArchivedCards(ctx: BoardContext, params: URLSearchPara
   }
 }
 
-/** When each person last signed in, by id. It is kept on the login, not the profile, and read 1,000 at a time. Throws on a read error. */
-async function lastSignIns(serviceClient: ServiceClient): Promise<Map<string, string>> {
-  const seen = new Map<string, string>();
-  for (let page = 1; ; page++) {
-    const { data, error } = await serviceClient.auth.admin.listUsers({ page, perPage: 1000 });
-    if (error) throw error;
-    for (const user of data.users) {
-      if (user.last_sign_in_at) seen.set(user.id, user.last_sign_in_at);
-    }
-    if (data.users.length < 1000) break;
-  }
-  return seen;
+/** When each of these people last signed in, by id. It is kept on the login, not the profile. Throws on a read error. */
+async function lastSignIns(serviceClient: ServiceClient, ids: readonly string[]): Promise<Map<string, string>> {
+  const { data, error } = await selectForIds([...ids], (chunk) => serviceClient.rpc("sign_ins_of", { p_users: chunk }).order("user_id"));
+  if (error) throw error;
+  return new Map(data.filter((u) => typeof u.last_sign_in_at === "string").map((u) => [String(u.user_id), String(u.last_sign_in_at)]));
 }
 
 /**
@@ -336,7 +330,7 @@ export async function readBoardPeople(ctx: BoardContext, params: URLSearchParams
     const seen = await boardPeople(serviceClient, board);
     const [countries, signedIn] = await Promise.all([
       selectForIds([...seen.keys()], (chunk) => serviceClient.from("profiles").select("id, country_code").in("id", chunk).order("id")),
-      lastSignIns(serviceClient),
+      lastSignIns(serviceClient, [...seen.keys()]),
     ]);
     if (countries.error) throw countries.error;
     const countryOf = new Map(countries.data.map((p) => [String(p.id), String(p.country_code ?? "").trim().toUpperCase() || null]));
@@ -503,7 +497,8 @@ export const createCard = async (ctx: BoardContext): Promise<Response> => {
  * columnId, when it is another column, moves the card there in the same save, to index (none is the end).
  * The answers as they will stand are then checked for both columns: nothing the card must have before it
  * leaves the one it is in may be missing, and the one it goes to is checked as a new card's is. The details
- * and the move are saved together or not at all. The card's own column, or none, changes nothing here.
+ * and the move are saved together or not at all. The card's own column, or none, changes nothing here. A move
+ * sets the card's status as move_card's does, unless status is sent too, and the answer gives it ({ status }).
  */
 export const updateCard = async (ctx: BoardContext): Promise<Response> => {
   const { request, serviceClient, callerId, payload } = ctx;
@@ -540,11 +535,11 @@ export const updateCard = async (ctx: BoardContext): Promise<Response> => {
     // Checked for the column the card will be in once this is saved.
     const answers = payload.custom === undefined ? undefined : checkAnswers(ctx, board, to ?? from, payload.custom, stored.custom);
     if (answers instanceof Response) return answers;
-    let columns = new Map<string, string>();
+    let stages = new Map<string, Stage>();
     if (to) {
       const after = answers?.values ?? stored.custom;
-      columns = await columnNames(ctx, [from, to]);
-      const held = leaveRefusal(board.fields, board.fieldRules, after, from, columns.get(from) ?? "Unknown");
+      stages = await stagesOf(ctx, [board.id]);
+      const held = leaveRefusal(board.fields, board.fieldRules, after, from, stages.get(from)?.name ?? "Unknown");
       if (held) return jsonResponse({ error: held }, request, 400);
       const missing = addRefusal(board.fields, board.fieldRules, after, to, true);
       if (missing) return jsonResponse({ error: missing }, request, 400);
@@ -584,10 +579,14 @@ export const updateCard = async (ctx: BoardContext): Promise<Response> => {
       const said = [listChangeText(people, nameOf), roleChangeText(roles, nameOf)].filter(Boolean).join(" ");
       await writeAudit(serviceClient, cardEntry(ctx, now, board, "card_assigned", said));
     }
+    // The status the move gave it is part of the move's line; one sent with it is in the edit's.
+    const before = String(stored.status);
+    const status = card.status ?? (to ? statusAfterMove(before, stages.get(from) ?? null, stages.get(to) ?? null) : before);
     if (to) {
-      await writeAudit(serviceClient, cardEntry(ctx, now, board, "card_moved", `From "${columns.get(from) ?? "Unknown"}" to "${columns.get(to) ?? "Unknown"}"`));
+      const moved = `From "${stages.get(from)?.name ?? "Unknown"}" to "${stages.get(to)?.name ?? "Unknown"}"`;
+      await writeAudit(serviceClient, cardEntry(ctx, now, board, "card_moved", moved + (card.status === undefined ? statusMovedText(before, status) : "")));
     }
-    return jsonResponse({ message: "Card saved." }, request);
+    return jsonResponse({ message: "Card saved.", status }, request);
   } catch (error) {
     return internalError(request, error, "update card");
   }
@@ -597,7 +596,9 @@ export const updateCard = async (ctx: BoardContext): Promise<Response> => {
  * POST { id, columnId, index? }: moves a card to a column of its board. index is where it ends up among that
  * column's other cards, from 0; none, or one past the end, is the end. A card can't leave a column for
  * another while a field that must be answered before leaving it has no answer, nor enter one while a field
- * required there has none, nor one whose limit holds and is reached.
+ * required there has none, nor one whose limit holds and is reached. Into another column the card's status
+ * follows: Completed on reaching the Done stage, In Progress on leaving it (a Completed card) or on leaving the
+ * board's first stage (a Not Started one), Blocked left alone (card-status.ts). The answer gives it ({ status }).
  */
 export const moveCard = async (ctx: BoardContext): Promise<Response> => {
   const { request, serviceClient, callerId, payload } = ctx;
@@ -609,8 +610,9 @@ export const moveCard = async (ctx: BoardContext): Promise<Response> => {
   const { card, board } = loaded;
   const from = String(card.column_id);
   const to = payload.columnId.toLowerCase();
+  const stages = from !== to ? await stagesOf(ctx, [board.id]) : new Map<string, Stage>();
   if (from !== to) {
-    const name = (await columnNames(ctx, [from])).get(from) ?? "Unknown";
+    const name = stages.get(from)?.name ?? "Unknown";
     const held = leaveRefusal(board.fields, board.fieldRules, card.custom, from, name);
     if (held) return jsonResponse({ error: held }, request, 400);
     const missing = addRefusal(board.fields, board.fieldRules, card.custom, to, true);
@@ -619,11 +621,13 @@ export const moveCard = async (ctx: BoardContext): Promise<Response> => {
   const { error } = await serviceClient.rpc("move_board_card", { p_card: card.id, p_column: to, p_index: index.index, p_actor: callerId });
   if (error) return (await cardRefusal(ctx, error, { columnId: to })) ?? internalError(request, error, "move card");
   // A new place in the same column is not a line.
+  const before = String(card.status);
+  const status = from !== to ? statusAfterMove(before, stages.get(from) ?? null, stages.get(to) ?? null) : before;
   if (from !== to) {
-    const names = await columnNames(ctx, [from, to]);
-    await writeAudit(serviceClient, cardEntry(ctx, card, board, "card_moved", `From "${names.get(from) ?? "Unknown"}" to "${names.get(to) ?? "Unknown"}"`));
+    await writeAudit(serviceClient, cardEntry(ctx, card, board, "card_moved",
+      `From "${stages.get(from)?.name ?? "Unknown"}" to "${stages.get(to)?.name ?? "Unknown"}"${statusMovedText(before, status)}`));
   }
-  return jsonResponse({ message: "Card moved." }, request);
+  return jsonResponse({ message: "Card moved.", status }, request);
 };
 
 /**
@@ -726,7 +730,8 @@ export const copyCard = async (ctx: BoardContext): Promise<Response> => {
  * the old board's and are dropped; an answer is kept where the new board has a field under the same key;
  * and someone who can't see the new board comes off the card and off its checklist items. It takes the new
  * board's next number and keeps its code. The new column's limit, the new board's cap and the fields a card needs to enter
- * that column all apply, and it is all saved together or not at all.
+ * that column all apply, and it is all saved together or not at all. Its status follows the move as move_card's
+ * does, from the stage it left to the one it lands in, and the answer gives it ({ status }).
  */
 export const moveCardToBoard = async (ctx: BoardContext): Promise<Response> => {
   const { request, serviceClient, callerId, payload } = ctx;
@@ -757,9 +762,12 @@ export const moveCardToBoard = async (ctx: BoardContext): Promise<Response> => {
       p_unique: uniqueAnswers(target.fields, target.fieldRules, columnId, custom),
     });
     if (error) return (await cardRefusal(ctx, error, { board: target, columnId, values: custom })) ?? internalError(request, error, "move card to board");
+    const stages = await stagesOf(ctx, [board.id, target.id]);
+    const before = String(card.status);
+    const status = statusAfterMove(before, stages.get(String(card.column_id)) ?? null, stages.get(columnId) ?? null);
     // The line is the new board's, where the card now is; the card's own history has it either way.
-    await writeAudit(serviceClient, cardEntry(ctx, card, target, "card_moved_board", `From "${board.name}" to "${target.name}"`));
-    return jsonResponse({ message: `Card moved to "${target.name}".` }, request);
+    await writeAudit(serviceClient, cardEntry(ctx, card, target, "card_moved_board", `From "${board.name}" to "${target.name}"${statusMovedText(before, status)}`));
+    return jsonResponse({ message: `Card moved to "${target.name}".`, status }, request);
   } catch (error) {
     return internalError(request, error, "move card to board");
   }

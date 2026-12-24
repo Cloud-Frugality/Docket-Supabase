@@ -23,7 +23,7 @@ export const REFUSED = {
   pdfActive: "This PDF runs scripts or launches programs, which is not allowed.",
   pdfFiles: "This PDF carries other files inside it or uses an XFA form, which is not allowed.",
   program: "This file has a program inside it, which is not allowed.",
-  template: "This file loads a template or an object from somewhere else when it is opened, which is not allowed.",
+  template: "This file loads a template, an object or a picture from somewhere else when it is opened, which is not allowed.",
   rtfObject: "This file has an embedded object, which is not allowed in rich text.",
   locked: "This file is password-protected, so it can't be checked. Remove the password and upload it again.",
 } as const;
@@ -222,9 +222,15 @@ const FETCHED_KIND = /(oleObject|frame|subDocument|attachedTemplate)["']/i;
 // Somewhere else: over a network, or through a handler that fetches for it. A file: address is only
 // somewhere else when it is not a drive on this computer (file:///C:/...), however many slashes it is written with.
 const ELSEWHERE = /^(https?:|ftp:|\\\\|\/\/|file:(?!\/{0,3}(?:localhost\/)?[a-z][:|][\\/])|mhtml:|ms-[a-z-]+:|x-usc:)/i;
+// Another computer's files (\\\\server\\share, however it is written). Windows signs in to one it is asked to open, so
+// nothing in a document may point there but a link the reader clicks: a picture linked this way is fetched as
+// the document is drawn, and hands over the reader's sign-in.
+const OTHER_COMPUTER = /^(\\\\|\/\/|file:(?!\/{0,3}(?:localhost\/)?[a-z][:|][\\/]))/i;
 /** An address as it will be read: spaces and control characters in it are dropped before it is used. */
 // eslint-disable-next-line no-control-regex
 const isElsewhere = (target: string) => ELSEWHERE.test(target.replace(/[\u0000-\u0020]/g, ""));
+// eslint-disable-next-line no-control-regex
+const isOtherComputer = (target: string) => OTHER_COMPUTER.test(target.replace(/[\u0000-\u0020]/g, "").replaceAll("%5c", "\\").replaceAll("%5C", "\\"));
 // The most of one document's relationship files, and of its embedded objects, that is unpacked to be read.
 // One with more than this can't be checked, so it is refused rather than passed half read.
 const MAX_RELS_READ = 32 * 1024 * 1024;
@@ -302,7 +308,10 @@ async function inspectZip(bytes: Uint8Array, ending: string): Promise<Finding[]>
     for (const relationship of relationships) {
       const target = /\bTarget\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(relationship);
       const plain = xmlPlain(relationship);
-      if (FETCHED_KIND.test(plain) && isElsewhere(xmlPlain(target?.[1] ?? target?.[2] ?? ""))) found.push("template");
+      const address = xmlPlain(target?.[1] ?? target?.[2] ?? "");
+      if (FETCHED_KIND.test(plain) && isElsewhere(address)) found.push("template");
+      // Only one kept outside the document: a part inside it is named with a single slash.
+      else if (/TargetMode\s*=\s*["']External/i.test(plain) && !/\/hyperlink["']/i.test(plain) && isOtherComputer(address)) found.push("template");
       if (/macrosheet["']/i.test(plain)) found.push("macros");
     }
   }
@@ -889,6 +898,21 @@ function rtfFetchesTemplate(bytes: Uint8Array): boolean {
   return false;
 }
 
+const RTF_PICTURE = ascii("INCLUDEPICTURE");
+
+/** Whether rich text draws a picture kept on another computer. */
+function rtfLinksPicture(bytes: Uint8Array): boolean {
+  for (let at = find(bytes, RTF_PICTURE); at >= 0; at = find(bytes, RTF_PICTURE, at + 1)) {
+    const from = at + RTF_PICTURE.length;
+    // The address is the first thing in quotes. Backslashes are doubled for rich text and again for the field, so
+    // however many it starts with, one that starts with some is another computer's.
+    const quoted = /"([^"]{1,2000})"/.exec(latin1(bytes.subarray(from, from + 2100)))?.[1] ?? "";
+    const target = quoted.replace(/\\'([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/^\\{2,}/, "\\\\");
+    if (isOtherComputer(target)) return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------- the rest
 
 const startsWith = (bytes: Uint8Array, ...signature: number[]) => matchesAt(bytes, Uint8Array.from(signature), 0);
@@ -945,7 +969,7 @@ async function findings(bytes: Uint8Array, fileName: string): Promise<Finding[]>
       // Embedded objects are how rich text has carried attacks; ordinary letters and reports have none.
       return [
         ...(find(bytes, ascii("\\objdata")) >= 0 || find(bytes, ascii("\\objemb")) >= 0 ? ["rtfObject" as const] : []),
-        ...(rtfFetchesTemplate(bytes) ? ["template" as const] : []),
+        ...(rtfFetchesTemplate(bytes) || rtfLinksPicture(bytes) ? ["template" as const] : []),
       ];
     case "drawio":
       return unless(looksLikeText(bytes) && /<mxfile|<mxGraphModel/.test(head(bytes)));

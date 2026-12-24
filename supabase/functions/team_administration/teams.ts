@@ -12,6 +12,7 @@ import { assistantSetting, storedAbilities } from "../_shared/assistants.ts";
 import { storedServices } from "../_shared/assistant-services.ts";
 import { storedCompany } from "../_shared/company.ts";
 import { canManageMembers, cleanTeamDetails, joiningIds, newTeamChoices, normalizeTeamSettings, normalizeMembers, normalizeTeamIds, personTeamsError, selfLockoutError, type TeamRole } from "../_shared/team-rules.ts";
+import { recorded } from "./recorded.ts";
 import { GLOBAL_ONLY, roleInTeam, type TeamContext, teamExists, theOrganisation } from "./context.ts";
 
 // Teams: who is in them, their name, country and switch (a global admin's) and their settings (their team admins').
@@ -223,24 +224,29 @@ export const updateTeam = async (ctx: TeamContext): Promise<Response> => {
 };
 
 export const deleteTeam = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, globalAdmin, payload, history } = ctx;
+  const { request, serviceClient, globalAdmin, payload } = ctx;
   if (!globalAdmin) return jsonResponse({ error: GLOBAL_ONLY }, request, 403);
   const teamId = typeof payload.teamId === "string" ? payload.teamId : "";
   if (!isUuid(teamId)) return jsonResponse({ error: "A valid team id is required." }, request, 400);
+  const { data: team, error: readError } = await serviceClient.from("teams").select("name").eq("id", teamId).maybeSingle();
+  if (readError) return internalError(request, readError, "team read");
+  if (!team) return jsonResponse({ message: "Team deleted." }, request);
   // Memberships cascade away with the team; the clients, engagements and
   // boards it owns block the delete (on delete restrict).
-  const { data: gone, error } = await serviceClient.from("teams").delete().eq("id", teamId).select("name");
-  if ((error as { code?: string } | null)?.code === "23503") {
-    return jsonResponse({ error: "This team owns clients, engagements or boards, so it can't be deleted. Switch it off instead." }, request, 409);
-  }
-  if (error) return internalError(request, error, "team delete");
-  // The team column is left empty: the team it would name has gone.
-  if (gone?.length) await history({ action: "team_deleted", targetKind: "team", targetId: teamId, detail: { name: gone[0].name } });
+  // The team column is left empty: the team it would name will have gone.
+  const failed = await recorded(ctx, { action: "team_deleted", targetKind: "team", targetId: teamId, detail: { name: team.name } }, async () => {
+    const { error } = await serviceClient.from("teams").delete().eq("id", teamId);
+    if ((error as { code?: string } | null)?.code === "23503") {
+      return jsonResponse({ error: "This team owns clients, engagements or boards, so it can't be deleted. Switch it off instead." }, request, 409);
+    }
+    return error ? internalError(request, error, "team delete") : null;
+  });
+  if (failed) return failed;
   return jsonResponse({ message: "Team deleted." }, request);
 };
 
 export const saveMembers = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, callerId, globalAdmin, payload, history } = ctx;
+  const { request, serviceClient, callerId, globalAdmin, payload } = ctx;
   const teamId = typeof payload.teamId === "string" ? payload.teamId : "";
   if (!isUuid(teamId)) return jsonResponse({ error: "A valid team id is required." }, request, 400);
   if (!canManageMembers(globalAdmin, await roleInTeam(serviceClient, teamId, callerId))) {
@@ -267,13 +273,7 @@ export const saveMembers = async (ctx: TeamContext): Promise<Response> => {
   if (found.length !== ids.length) {
     return jsonResponse({ error: "Everyone added to the team must be an active person." }, request, 400);
   }
-  const { error } = await serviceClient.rpc("replace_team_members", {
-    p_team_id: teamId,
-    p_rows: normalized.rows,
-    p_actor: callerId,
-  });
-  if (error) return internalError(request, error, "team members replace");
-  await history({
+  const failed = await recorded(ctx, {
     action: "team_members_saved",
     targetKind: "team",
     targetId: teamId,
@@ -283,7 +283,15 @@ export const saveMembers = async (ctx: TeamContext): Promise<Response> => {
       Object.fromEntries(before.map((m) => [String(m.user_id), m.role])),
       Object.fromEntries(normalized.rows.map((m) => [m.user_id, m.role])),
     ),
+  }, async () => {
+    const { error } = await serviceClient.rpc("replace_team_members", {
+      p_team_id: teamId,
+      p_rows: normalized.rows,
+      p_actor: callerId,
+    });
+    return error ? internalError(request, error, "team members replace") : null;
   });
+  if (failed) return failed;
   return jsonResponse({ message: "Team members saved." }, request);
 };
 
@@ -291,7 +299,7 @@ export const saveMembers = async (ctx: TeamContext): Promise<Response> => {
 // their drawer. The caller must run every team involved. Teams they're
 // already in are left as they are.
 export const updatePersonTeams = async (ctx: TeamContext): Promise<Response> => {
-  const { request, serviceClient, callerId, globalAdmin, payload, history } = ctx;
+  const { request, serviceClient, callerId, globalAdmin, payload } = ctx;
   // Lower case, as the caller's own id is, so "is this me?" can't be dodged with capitals.
   const personId = typeof payload.personId === "string" ? payload.personId.trim().toLowerCase() : "";
   if (!isUuid(personId)) return jsonResponse({ error: "A valid person id is required." }, request, 400);
@@ -323,10 +331,12 @@ export const updatePersonTeams = async (ctx: TeamContext): Promise<Response> => 
   if (teams.data.length !== add.length) return jsonResponse({ error: "One of those teams is inactive or does not exist." }, request, 400);
 
   // Out of some and into others together, or not at all.
-  const { error } = await serviceClient.rpc("change_person_teams", { p_user: personId, p_add: add, p_remove: remove, p_actor: callerId });
-  if (error) return internalError(request, error, "change person teams");
   if (add.length > 0 || remove.length > 0) {
-    await history({ action: "person_teams_changed", targetKind: "person", targetId: personId, detail: { addedTo: add, removedFrom: remove } });
+    const failed = await recorded(ctx, { action: "person_teams_changed", targetKind: "person", targetId: personId, detail: { addedTo: add, removedFrom: remove } }, async () => {
+      const { error } = await serviceClient.rpc("change_person_teams", { p_user: personId, p_add: add, p_remove: remove, p_actor: callerId });
+      return error ? internalError(request, error, "change person teams") : null;
+    });
+    if (failed) return failed;
   }
   return jsonResponse({ message: "Teams saved." }, request);
 };

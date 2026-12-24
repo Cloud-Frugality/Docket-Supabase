@@ -149,9 +149,10 @@ async function resolveHome(ctx: BoardContext, teamId: string, clientRaw: unknown
 const NAME_TAKEN = "A board of that name is already in this team.";
 
 /**
- * POST { teamId, name, description?, clientId?, engagementId?, templateId?, copyOf? }: a new board, for the
+ * POST { teamId, name, description?, clientId?, engagementId?, templateId?, copyOf?, empty? }: a new board, for the
  * team's admins and global admins. From a template it takes the template's columns, labels, fields and their
- * column rules; as a copy, the other board's, and who may see it, never its cards; otherwise it starts
+ * column rules; as a copy, the other board's, and who may see it, never its cards; `empty` starts with no
+ * columns and no labels, for whoever makes it to add their own; otherwise it starts
  * with To Do, In Progress and Done and the labels Critical, High, Medium and Low, and nobody but the admins sees it until they say who.
  * A copy's list is checked as a saved one is, for the team the copy is in: whoever that team's board can't
  * name (someone no longer active, a team that has gone, another team's group) is left out.
@@ -198,6 +199,9 @@ export const createBoard = async (ctx: BoardContext): Promise<Response> => {
       if (!data) return jsonResponse({ error: "Template not found." }, request, 404);
       setup = storedTemplate(data);
       from = "From a template";
+    } else if (payload.empty === true) {
+      setup = templateOf([], [], []);
+      from = "Started empty";
     }
     // The columns get their ids here, so the rules, kept by a column's place, can name them.
     const columns = setup.columns.map((c) => ({ ...c, id: crypto.randomUUID() }));
@@ -270,19 +274,24 @@ export const updateBoard = async (ctx: BoardContext): Promise<Response> => {
     change.engagement_id = home.engagementId;
   }
   if (Object.keys(change).length === 0) return jsonResponse({ error: "There is nothing to change." }, request, 400);
-  const { error } = await serviceClient.from("boards").update({ ...change, updated_at: new Date().toISOString(), updated_by: callerId }).eq("id", board.id);
-  if (isUniqueViolation(error)) return jsonResponse({ error: NAME_TAKEN }, request, 409);
-  if (error) return internalError(request, error, "update board");
+  const save = async (): Promise<Response | null> => {
+    const { error } = await serviceClient.from("boards").update({ ...change, updated_at: new Date().toISOString(), updated_by: callerId }).eq("id", board.id);
+    if (isUniqueViolation(error)) return jsonResponse({ error: NAME_TAKEN }, request, 409);
+    return error ? internalError(request, error, "update board") : null;
+  };
   const parts = [
     change.name !== undefined && change.name !== board.name ? `name (was "${board.name}")` : "",
     change.description !== undefined && change.description !== board.description ? "description" : "",
     "client_id" in change && (change.client_id !== board.clientId || change.engagement_id !== board.engagementId) ? "client or engagement" : "",
     "archive_done_days" in change && change.archive_done_days !== board.archiveDoneDays ? `archiving of finished cards (was ${board.archiveDoneDays === null ? "never" : `after ${board.archiveDoneDays} days`})` : "",
   ].filter(Boolean);
-  if (parts.length > 0) {
-    const now = { ...board, name: details.name ?? board.name, clientId: "client_id" in change ? change.client_id as string | null : board.clientId, engagementId: "client_id" in change ? change.engagement_id as string | null : board.engagementId };
-    await writeAudit(serviceClient, boardEntry(ctx, now, "board_updated", `Changed: ${parts.join(", ")}`));
-  }
+  const now = { ...board, name: details.name ?? board.name, clientId: "client_id" in change ? change.client_id as string | null : board.clientId, engagementId: "client_id" in change ? change.engagement_id as string | null : board.engagementId };
+  const entry = boardEntry(ctx, now, "board_updated", `Changed: ${parts.join(", ")}`);
+  // The client or engagement it belongs to decides who sees it, so a change of that is in the audit log before it is made.
+  const moved = "client_id" in change && (change.client_id !== board.clientId || change.engagement_id !== board.engagementId);
+  const failed = moved ? await audited(serviceClient, request, entry, save) : await save();
+  if (failed) return failed;
+  if (!moved && parts.length > 0) await writeAudit(serviceClient, entry);
   return jsonResponse({ message: "Board saved." }, request);
 };
 

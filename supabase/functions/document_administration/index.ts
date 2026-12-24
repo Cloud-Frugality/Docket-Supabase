@@ -10,8 +10,8 @@ import { ENTITY, handleCopyDocument, handleDispose, handleExtendRetention, handl
 import { type Reader } from "./reading.ts";
 import { handleDashboard, handleWaitingCount, handleApproval, handleDecide } from "./approvals.ts";
 import { handleList, handleColumnValues, handleFacets, handleBinTree, handleFolders, handleFoldersOf, handleAllFolders, handleMoveTargets, handleVersions } from "./lists.ts";
-import { handleChanges, handleUrl, handleHistory, handleDisposals, handleJobs } from "./reads.ts";
-import { handleAccess, handleSetAccess, handleAddShare, handleRemoveShare } from "./access.ts";
+import { handleChanges, handleUrl, handleFacts, handleHistory, handleDisposals, handleJobs } from "./reads.ts";
+import { handleAccess, handleSetAccess } from "./access.ts";
 import { handleCreateFolder, handleRenameFolder, handleMoveFolder, handleDeleteFolder, handleApplyTemplate } from "./folders.ts";
 import { handleUpdate, handleSetHold, handleCheckOut, handleCheckIn, handleSetPlaceHold, handleBatch, handleCancelJob } from "./file-changes.ts";
 
@@ -48,8 +48,6 @@ const MUTATIONS: Record<string, (ctx: MutationContext) => Promise<Response>> = {
   batch: handleBatch,
   cancel_job: handleCancelJob,
   set_access: handleSetAccess,
-  add_share: handleAddShare,
-  remove_share: handleRemoveShare,
   apply_folder_template: handleApplyTemplate,
   save_alert: (ctx) => handleSaveAlert(ctx.serviceClient, ctx.callerId, ctx.caller, ctx.request, ctx.payload),
   remove_alert: (ctx) => handleRemoveAlert(ctx.serviceClient, ctx.callerId, ctx.caller, ctx.request, ctx.payload),
@@ -85,7 +83,9 @@ Deno.serve((request) =>
       const action = params.get("action") ?? "list";
       // The costly reads take a token from the caller's read buckets.
       const heavy = action === "facets" || action === "dashboard" || action === "all_folders" || action === "waiting_count" ||
-        (action === "list" && (params.get("search") ?? "").trim() !== "");
+        action === "column_values" ||
+        // Text looked for inside names and details can't use an index.
+        (action === "list" && ["search", "find", "nameContains"].some((key) => (params.get(key) ?? "").trim() !== ""));
       const within = action === "document_url"
         ? await takeDownloadToken(serviceClient, callerId, downloadCeilingReached(serviceClient, callerId, DOWNLOADS_AN_HOUR))
         : !heavy || await takeHeavyReadToken(serviceClient, callerId);
@@ -114,6 +114,7 @@ Deno.serve((request) =>
       if (action === "approval") return handleApproval(reader, request, params, perm.level);
       if (action === "document_url") return handleUrl(reader, request, params, perm.level);
       if (action === "history") return handleHistory(reader, request, params);
+      if (action === "facts") return handleFacts(reader, request, params);
       if (action === "access") return handleAccess(reader, request, params, caller);
       if (action === "alerts") return handleAlerts(serviceClient, callerId, caller, request, params);
       if (action === "my_alerts") return handleMyAlerts(serviceClient, callerId, caller, request);
