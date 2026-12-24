@@ -10,6 +10,7 @@ import { changedKeys } from "../_shared/admin-events.ts";
 import { ASSISTANT_SETTINGS, assistantSetting, type AssistantSetting } from "../_shared/assistants.ts";
 import { parseServices, storedServices } from "../_shared/assistant-services.ts";
 import { parseCompany, storedCompany } from "../_shared/company.ts";
+import { parseAccent, storedAccent } from "../_shared/accent.ts";
 import { NOT_YOURS, SETTING, mayManage, type TeamContext, theOrganisation } from "./context.ts";
 
 // The organisation: its settings and its upload checks.
@@ -86,6 +87,9 @@ export const updateOrganisation = async (ctx: TeamContext): Promise<Response> =>
   // Its own company details, kept unless sent.
   const company = payload.company === undefined ? { ok: true as const, company: storedCompany(org.company) } : parseCompany(payload.company);
   if (!company.ok) return jsonResponse({ error: company.error }, request, 400);
+  // The colour the app is painted in, kept unless sent; null is Docket's blue.
+  const accent = payload.accentColour === undefined ? { ok: true as const, accent: storedAccent(org.accent_colour) } : parseAccent(payload.accentColour);
+  if (!accent.ok) return jsonResponse({ error: accent.error }, request, 400);
   // Kept unless sent; null switches the automatic delete off.
   const binDays = payload.binRetentionDays === undefined
     ? { ok: true as const, days: typeof org.bin_retention_days === "number" ? org.bin_retention_days : null }
@@ -132,6 +136,7 @@ export const updateOrganisation = async (ctx: TeamContext): Promise<Response> =>
     assistants,
     assistant_services: services.services,
     company: company.company,
+    accent_colour: accent.accent,
     bin_retention_days: binDays.days,
     opened_events_keep_months: openedMonths.months,
   };

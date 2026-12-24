@@ -41,7 +41,7 @@ export async function roleInTeam(serviceClient: ServiceClient, teamId: string, u
 export async function theOrganisation(serviceClient: ServiceClient) {
   return await serviceClient
     .from("organisations")
-    .select("id, name, default_country_code, lock_country, time_zone, date_format, clients_enabled, engagements_enabled, folders_enabled, allow_self_approval, folders_deleted_with_files, boards_enabled, assistants, assistant_services, bin_retention_days, opened_events_keep_months, upload_types, upload_max_mb, upload_checks_off, client_term, clients_term, engagement_term, engagements_term, folder_term, folders_term, client_icon, engagement_icon, folder_icon, company")
+    .select("id, name, default_country_code, lock_country, time_zone, date_format, clients_enabled, engagements_enabled, folders_enabled, allow_self_approval, folders_deleted_with_files, boards_enabled, assistants, assistant_services, bin_retention_days, opened_events_keep_months, upload_types, upload_max_mb, upload_checks_off, client_term, clients_term, engagement_term, engagements_term, folder_term, folders_term, client_icon, engagement_icon, folder_icon, company, accent_colour")
     .order("created_at")
     .limit(1)
     .single();

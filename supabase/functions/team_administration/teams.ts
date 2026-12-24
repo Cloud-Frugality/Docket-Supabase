@@ -11,6 +11,7 @@ import { changedKeys } from "../_shared/admin-events.ts";
 import { assistantSetting, storedAbilities } from "../_shared/assistants.ts";
 import { storedServices } from "../_shared/assistant-services.ts";
 import { storedCompany } from "../_shared/company.ts";
+import { storedAccent } from "../_shared/accent.ts";
 import { canManageMembers, cleanTeamDetails, joiningIds, newTeamChoices, normalizeTeamSettings, normalizeMembers, normalizeTeamIds, personTeamsError, selfLockoutError, type TeamRole } from "../_shared/team-rules.ts";
 import { recorded } from "./recorded.ts";
 import { GLOBAL_ONLY, roleInTeam, type TeamContext, teamExists, theOrganisation } from "./context.ts";
@@ -117,6 +118,8 @@ return jsonResponse({
     boardsEnabled: org.boards_enabled !== false,
     // Its own company details: registered and trading names, numbers and registered address.
     company: storedCompany(org.company),
+    // The colour the app paints in, #RRGGBB; null for Docket's blue.
+    accentColour: storedAccent(org.accent_colour),
     // Whether assistants such as Claude may act for people (off or on), and what each service switched on may do.
     assistants: assistantSetting(org.assistants),
     assistantServices: storedServices(org.assistant_services),
