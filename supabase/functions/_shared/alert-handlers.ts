@@ -79,13 +79,13 @@ async function membersOf(serviceClient: ServiceClient, groupIds: string[], shown
   const teamIds = [...new Set([...((teamRows ?? []) as Row[]).map((t) => String(t.id)), ...alerted("team")])];
   const groups = [...new Set([...groupIds, ...alerted("group")])];
   const [teamMembers, groupMembers] = await Promise.all([
-    selectForIds(teamIds, (chunk) => serviceClient.from("team_members").select("team_id, profile_id").in("team_id", chunk).order("team_id").order("profile_id")),
+    selectForIds(teamIds, (chunk) => serviceClient.from("team_members").select("team_id, user_id").in("team_id", chunk).order("team_id").order("user_id")),
     selectForIds(groups, (chunk) => serviceClient.from("approver_group_members").select("group_id, profile_id").in("group_id", chunk).order("group_id").order("profile_id")),
   ]);
   const failed = teamMembers.error ?? groupMembers.error;
   if (failed) throw failed;
   const pairs = [
-    ...teamMembers.data.map((r) => [String(r.team_id), String(r.profile_id)]),
+    ...teamMembers.data.map((r) => [String(r.team_id), String(r.user_id)]),
     ...groupMembers.data.map((r) => [String(r.group_id), String(r.profile_id)]),
   ];
   const names = await buildDisplayNameMap(serviceClient, pairs.map(([, person]) => person));
