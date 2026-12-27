@@ -12,6 +12,7 @@ import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.
 import { adminEntry, logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
 import { audited, auditedChange } from "../_shared/audit-guard.ts";
 import { teamsByPerson } from "../_shared/person-teams.ts";
+import { tellDirectory } from "../_shared/directory.ts";
 
 // People
 // A person and their login are one profiles row keyed by the auth user id,
@@ -330,6 +331,8 @@ Deno.serve((request) =>
         return null;
       });
       if (failed) return failed;
+      // So the app finds this server when they type their email to accept.
+      await tellDirectory({ add: [email] });
       return jsonResponse({ message: "Invite sent.", id: event.targetId }, request);
     }
 
@@ -482,6 +485,7 @@ Deno.serve((request) =>
         return internalError(request, inviteError);
       }
       await logAdminEvent(serviceClient, { actor: callerId, action: "invite_resent", targetKind: "person", targetId: personId });
+      await tellDirectory({ add: [user.email] });
       return jsonResponse({ message: "Invitation sent again." }, request);
     }
 
@@ -526,8 +530,9 @@ Deno.serve((request) =>
       const { data: worked, error: workedError } = await serviceClient.rpc("person_has_file_work", { p_user: personId });
       if (workedError) return internalError(request, workedError, "check file history");
       if (worked === true) return jsonResponse({ error: KEPT_RECORDS_ERROR }, request, 409);
-      // Read before it goes: the history keeps the name, since the profile won't.
+      // Read before it goes: the history keeps the name, since the profile won't, and the directory forgets the email.
       const { data: leaving } = await serviceClient.from("profiles").select("full_name").eq("id", personId).maybeSingle();
+      const { data: leavingUser } = await serviceClient.auth.admin.getUserById(personId);
       const failed = await auditedChange(serviceClient, request, {
         actor: callerId,
         action: "person_deleted",
@@ -542,6 +547,8 @@ Deno.serve((request) =>
           : internalError(request, error);
       });
       if (failed) return failed;
+      const leavingEmail = leavingUser?.user?.email;
+      if (leavingEmail) await tellDirectory({ remove: [leavingEmail] });
       return jsonResponse({ message: "Person deleted." }, request);
     }
 
