@@ -43,3 +43,6 @@ export function isActiveStatus(status: unknown): boolean {
 export function isAal2(token: string): boolean {
   return readAal(token) === "aal2";
 }
+
+/** Docket has switched the organisation off (caller_gate's suspended): every caller is refused, with this. */
+export const SUSPENDED = { error: "Docket is switched off for your organisation. Contact Docket to switch it on again.", code: "organisation_suspended" };

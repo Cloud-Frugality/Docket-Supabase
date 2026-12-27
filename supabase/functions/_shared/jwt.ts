@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.111.0";
-import { isAal2, isActiveStatus, readSessionId } from "./aal.ts";
+import { isAal2, isActiveStatus, readSessionId, SUSPENDED } from "./aal.ts";
 import type { ServiceClient } from "./service-client.ts";
 
 export interface AuthResult {
@@ -13,6 +13,7 @@ export interface AuthError {
   ok: false;
   status: number;
   error: string;
+  code?: string;
 }
 
 function getBearerToken(request: Request): string {
@@ -85,7 +86,10 @@ export async function assertAuthorizedCaller(
     console.error("caller gate:", gateError.message);
     return { ok: false as const, status: 500, error: "Unable to check your account. Try again." };
   }
-  const { status, session } = (gate ?? {}) as { status?: unknown; session?: unknown };
+  const { status, session, suspended } = (gate ?? {}) as { status?: unknown; session?: unknown; suspended?: unknown };
+  if (suspended === true) {
+    return { ok: false as const, status: 403, ...SUSPENDED };
+  }
   if (!isActiveStatus(status)) {
     return { ok: false as const, status: 403, error: "Your account is disabled. Ask an administrator to enable it." };
   }

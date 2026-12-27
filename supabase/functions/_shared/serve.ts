@@ -31,7 +31,7 @@ export async function withAuthorizedCaller(
 
   const auth = await assertAuthorizedCaller(request, env.publishableKey, env.secretKey, env.supabaseUrl);
   if (!auth.ok) {
-    return jsonResponse({ error: auth.error }, request, auth.status);
+    return jsonResponse(auth.code ? { error: auth.error, code: auth.code } : { error: auth.error }, request, auth.status);
   }
 
   // Catch a handler that throws, or Deno returns a bare 500 without CORS headers

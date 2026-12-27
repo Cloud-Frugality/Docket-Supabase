@@ -1,7 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.111.0";
 import { getCorsHeaders } from "../_shared/cors.ts";
 import { getEnvVars } from "../_shared/env.ts";
-import { isActiveStatus } from "../_shared/aal.ts";
+import { isActiveStatus, SUSPENDED } from "../_shared/aal.ts";
 import { writeAudit } from "../_shared/audit.ts";
 import { assistantSettings, myAssistants } from "../_shared/assistant-store.ts";
 import { allowedFor, offMessage, serviceOf, type AssistantService } from "../_shared/assistant-services.ts";
@@ -82,6 +82,7 @@ async function assistantCaller(request: Request): Promise<Caller | Response> {
     console.error("caller gate:", gateError.message);
     return json(request, { error: "Unable to check your account. Try again." }, 500);
   }
+  if (gate?.suspended === true) return json(request, SUSPENDED, 403);
   if (!isActiveStatus(gate?.status)) return json(request, { error: "Your account is disabled. Ask an administrator to enable it." }, 403);
   if (gate?.session !== true) return challenge(request, "This connection has ended. Connect again.");
 
