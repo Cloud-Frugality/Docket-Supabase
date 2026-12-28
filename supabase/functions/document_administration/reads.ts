@@ -3,7 +3,7 @@
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { internalError, jsonResponse } from "../_shared/http.ts";
 import { MAX_CHANGE_LINES, parseSince, summariseChanges } from "../_shared/sync-changes.ts";
-import { callerLevel, LEVEL_ALL, type CallerTeams } from "../_shared/permissions.ts";
+import { callerLevel, LEVEL_ALL, LEVEL_OWN, type CallerTeams } from "../_shared/permissions.ts";
 import { isUuid } from "../_shared/validation.ts";
 import { isPastTheEnd } from "../_shared/paging.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
@@ -16,7 +16,7 @@ import { registerFor } from "../_shared/document-access-load.ts";
 import { fileEntry, logDocumentEvent } from "../_shared/document-events-log.ts";
 import { writeAudit } from "../_shared/audit.ts";
 import { ENTITY, isRegister, readRegisterRow, REGISTER, type Row } from "../_shared/document-actions.ts";
-import { MAX_PAGE, MAX_OFFSET, type Reader } from "./reading.ts";
+import { MAX_PAGE, MAX_OFFSET, familyReadable, type Reader } from "./reading.ts";
 import { standingOn } from "./approvals.ts";
 
 /**
@@ -33,6 +33,8 @@ export async function handleChanges(reader: Reader, request: Request, params: UR
     p_since: since,
     p_teams: caller.globalAdmin ? null : caller.teamIds,
     p_limit: MAX_CHANGE_LINES + 1,
+    // Leaves out the lines of places this reader can't see.
+    p_user: reader.callerId,
   });
   if (error) return internalError(request, error, "sync log");
   const read = (data ?? {}) as { latest?: unknown; stale?: unknown; lines?: Row[] };
@@ -97,17 +99,31 @@ export async function handleUrl(reader: Reader, request: Request, params: URLSea
   return jsonResponse({ url: signed.signedUrl, fileName: row.file_name }, request);
 }
 
+// What familyReadable needs of each version.
+const FAMILY_COLUMNS = "family_id, archived_at, uploaded_by, file_uploaded_by";
+
+/** The 404 for a file the caller doesn't see, or one removed altogether that the recycle bin doesn't show them; else null. */
+async function familyHidden(reader: Reader, request: Request, versions: readonly Row[]): Promise<Response | null> {
+  try {
+    if (versions.length > 0 && (await familyReadable(reader, versions))) return null;
+  } catch (removedError) {
+    return internalError(request, removedError, "read document state");
+  }
+  return jsonResponse({ error: "Document not found." }, request, 404);
+}
+
 /** One file's history, every version of it, newest first. */
 export async function handleHistory(reader: Reader, request: Request, params: URLSearchParams) {
   const { serviceClient } = reader;
   const record = params.get("record") ?? "";
   const familyId = params.get("familyId") ?? "";
   if (!isRegister(record) || !isUuid(familyId)) return jsonResponse({ error: "Invalid document." }, request, 400);
-  // Only for a file the caller can see.
-  const { data: file, error: fileError } = await registerFor(serviceClient, reader.callerId, "id", undefined, reader.own)
-    .eq("record", record).eq("family_id", familyId).limit(1);
+  // Only for a file the caller can see, and one removed altogether only for whoever the recycle bin shows it to.
+  const { data: file, error: fileError } = await registerFor(serviceClient, reader.callerId, FAMILY_COLUMNS, undefined, reader.own)
+    .eq("record", record).eq("family_id", familyId);
   if (fileError) return internalError(request, fileError, "read document");
-  if (!file?.length) return jsonResponse({ error: "Document not found." }, request, 404);
+  const hidden = await familyHidden(reader, request, (file ?? []) as Row[]);
+  if (hidden) return hidden;
 
   const { data, error } = await serviceClient
     .from("document_events")
@@ -142,11 +158,12 @@ export async function handleFacts(reader: Reader, request: Request, params: URLS
   const familyId = params.get("familyId") ?? "";
   if (!isRegister(record) || !isUuid(familyId)) return jsonResponse({ error: "Invalid document." }, request, 400);
   // Only for a file the caller can see.
-  const { data, error } = await registerFor(serviceClient, reader.callerId, "version, created_at, uploaded_by, updated_at, updated_by", undefined, reader.own)
+  const { data, error } = await registerFor(serviceClient, reader.callerId, `version, created_at, updated_at, updated_by, ${FAMILY_COLUMNS}`, undefined, reader.own)
     .eq("record", record).eq("family_id", familyId).order("version", { ascending: true });
   if (error) return internalError(request, error, "read document");
   const versions = (data ?? []) as Row[];
-  if (versions.length === 0) return jsonResponse({ error: "Document not found." }, request, 404);
+  const hidden = await familyHidden(reader, request, versions);
+  if (hidden) return hidden;
 
   const { data: seen, error: seenError } = await serviceClient
     .from("audit_log")
@@ -182,10 +199,12 @@ export async function handleFacts(reader: Reader, request: Request, params: URLS
 
 /**
  * The disposal record: the files destroyed at the end of their retention,
- * newest first. A team's lines are for its own people; global admins read
- * every line, the ones from before a team was kept included.
+ * newest first. A team's lines are for its own people, and of those only the
+ * lines about a file they could have seen (disposals_for, at Documents Own
+ * narrowed as the list is); global admins read every line, the ones from
+ * before a team was kept included.
  */
-export async function handleDisposals(serviceClient: ServiceClient, request: Request, params: URLSearchParams, callerId: string, caller: CallerTeams) {
+export async function handleDisposals(serviceClient: ServiceClient, request: Request, params: URLSearchParams, callerId: string, caller: CallerTeams, readLevel: number) {
   if ((await callerLevel(serviceClient, callerId, ENTITY, "delete")) < LEVEL_ALL) {
     return jsonResponse({ error: "Only someone who can manage documents can read the disposal record." }, request, 403);
   }
@@ -196,8 +215,8 @@ export async function handleDisposals(serviceClient: ServiceClient, request: Req
   const search = (params.get("search") ?? "").replace(/[,()"'\\*%:]/g, " ").trim().slice(0, 100);
   const matching = (options: Record<string, unknown>) => {
     let q = serviceClient
-      .from("document_disposals")
-      .select("id, record, file_name, document_type, client_name, record_name, versions, retained_until, reason, disposed_by_name, disposed_at", options);
+      .rpc("disposals_for", { p_user: callerId, p_own: readLevel === LEVEL_OWN }, options)
+      .select("id, record, file_name, document_type, client_name, record_name, versions, retained_until, reason, disposed_by_name, disposed_at");
     if (teams !== null) q = q.in("team_id", teams);
     if (search) q = q.or(`file_name.ilike.*${search}*,client_name.ilike.*${search}*,record_name.ilike.*${search}*`);
     return q;

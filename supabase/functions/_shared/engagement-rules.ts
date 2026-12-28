@@ -126,6 +126,18 @@ export function clientDeleteError(caller: CallerTeams): string | null {
   return caller.globalAdmin ? null : "Only a global admin can delete a client. Archive it instead.";
 }
 
+/**
+ * At Own, why the caller can't act on this engagement, or null. A lookup that failed refuses, so an id the
+ * database chokes on can't slip past; one that found nothing is left to the handler to say.
+ */
+export function ownEngagementRefusalOf(
+  caller: CallerTeams,
+  found: { teamId: string } | { error: string; statusCode: number },
+): { status: number; error: string } | null {
+  if ("error" in found) return found.statusCode === 404 ? null : { status: found.statusCode, error: found.error };
+  return caller.teamIds.includes(found.teamId) ? null : { status: 403, error: "That engagement is not one of your teams'." };
+}
+
 /** Archiving (the app's delete) is for the owning team's admins. */
 export function engagementArchiveError(caller: CallerTeams, teamId: string): string | null {
   return caller.globalAdmin || caller.adminTeamIds.includes(teamId)

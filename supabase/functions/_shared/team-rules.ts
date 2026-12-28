@@ -53,6 +53,14 @@ export function normalizeMembers(raw: unknown): { rows: MemberRow[] } | { error:
   return { rows };
 }
 
+/** An approver group's members as sent, in lower case and each once, so "is this me?" can't be dodged with
+ *  capitals. Absent is none; null when it isn't a list of ids. */
+export function groupMemberIds(raw: unknown): string[] | null {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.some((id) => typeof id !== "string" || !UUID_RE.test(id))) return null;
+  return [...new Set((raw as string[]).map((id) => id.toLowerCase()))];
+}
+
 /** A list of team ids, deduplicated, or why it's refused. Absent is empty. */
 export function normalizeTeamIds(raw: unknown): { ids: string[] } | { error: string } {
   if (raw === undefined) return { ids: [] };

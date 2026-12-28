@@ -358,7 +358,7 @@ const TOOLS: readonly Tool[] = [
   {
     name: "list_board_people",
     title: "List Board People",
-    description: "Lists the people who can see a board, by name and email: the people a card or a checklist item can be given to.",
+    description: "Lists the people who can see a board, by name, and by email where the person shares a team with them: the people a card or a checklist item can be given to.",
     ability: "boards.see",
     changes: false,
     fields: { boardId: { kind: "id", about: "The board's id.", required: true } },
@@ -930,6 +930,16 @@ export interface Person {
   id: string;
   name: string;
   email: string;
+}
+
+/**
+ * A board's people as list_board_people gives them, A to Z: each by name, and by email only where the person
+ * could read it in Docket (someone in one of their teams, or anyone for a global admin), as a team's member list.
+ */
+export function boardPeopleListed(people: readonly Person[], emailShown: ReadonlySet<string> | "all"): { name: string; email?: string }[] {
+  return [...people]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((p) => (emailShown === "all" || emailShown.has(p.id) ? { name: p.name, email: p.email } : { name: p.name }));
 }
 
 /**

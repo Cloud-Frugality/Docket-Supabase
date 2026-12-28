@@ -2,6 +2,7 @@ import { jsonResponse, readPayload } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
 import { RATE_LIMIT_RESPONSE, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
+import { forgetCallerContexts } from "../_shared/permissions.ts";
 import { deleteApproverGroup, readApprovalRules, readApproverGroups, saveApproverGroup, setApprovalRule } from "./approvals.ts";
 import { deleteDocumentCategory, readCategories, readDocumentTypes, saveDocumentCategory } from "./categories.ts";
 import { isGlobalAdmin, type TeamContext } from "./context.ts";
@@ -59,6 +60,9 @@ const MUTATIONS: Record<string, (ctx: TeamContext) => Promise<Response>> = {
 
 Deno.serve((request) =>
   withAuthorizedCaller(request, async ({ request, serviceClient, callerId }) => {
+  // A change is checked against the caller's roles as they are now, not as this instance last read them,
+  // so someone just demoted can't use the old rights to give themselves them back.
+  if (request.method !== "GET") forgetCallerContexts();
   const globalAdmin = await isGlobalAdmin(serviceClient, callerId);
   // One line of admin history, by the caller.
   const history = (event: Omit<AdminEventInput, "actor">) => logAdminEvent(serviceClient, { actor: callerId, ...event });

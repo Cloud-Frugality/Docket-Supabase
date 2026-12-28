@@ -32,6 +32,16 @@ export function folderDeleteRefusal(contents: { folders: number; files: number; 
 }
 
 /**
+ * Why a folder can't be deleted for the folders under it, or null when it can: each goes with it, so the caller
+ * must be able to see and change each, as deleting it alone would ask. One restricted against them is not named.
+ */
+export function folderTreeRefusal(inside: readonly { seen: boolean; canEdit: boolean }[]): string | null {
+  if (inside.some((f) => !f.seen)) return "Some of the folders in this folder are hidden from you, so it can't be deleted.";
+  if (inside.some((f) => !f.canEdit)) return "You can't make changes to some of the folders in this folder, so it can't be deleted.";
+  return null;
+}
+
+/**
  * What refuses deleting a folder whose files can't all go to the recycle bin:
  * how many, and the first reason. `reasons` holds one reason a file. Null
  * when every file can go.

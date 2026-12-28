@@ -4,9 +4,8 @@ import { isUniqueViolation, isUuid } from "../_shared/validation.ts";
 import { LEVEL_ALL, callerLevel, callerTeams } from "../_shared/permissions.ts";
 import { placeFor } from "../_shared/document-access-load.ts";
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
-import { idList } from "../_shared/list-links.ts";
 import { draftRuleRight, parseGroupName, RULE_SCOPES, type RuleScope } from "../_shared/file-approval.ts";
-import { canManageMembers } from "../_shared/team-rules.ts";
+import { canManageMembers, groupMemberIds } from "../_shared/team-rules.ts";
 import { recorded } from "./recorded.ts";
 import { SETTING, mayManage, roleInTeam, type TeamContext } from "./context.ts";
 
@@ -185,11 +184,11 @@ export const saveApproverGroup = async (ctx: TeamContext): Promise<Response> => 
   if (groupId !== null && !isUuid(groupId)) return jsonResponse({ error: "Invalid group id." }, request, 400);
   const parsed = parseGroupName(payload.name);
   if (!parsed.ok) return jsonResponse({ error: parsed.error }, request, 400);
-  const memberIds = idList(payload.memberIds);
+  const memberIds = groupMemberIds(payload.memberIds);
   if (!memberIds) return jsonResponse({ error: "Members must be a list." }, request, 400);
   // A group approves files and can be given boards, so keeping the organisation's groups must not be a way
   // into them: only a global admin adds themselves. One already in it may stay.
-  if (teamId === null && !ctx.globalAdmin && memberIds.includes(callerId)) {
+  if (teamId === null && !ctx.globalAdmin && memberIds.includes(callerId.toLowerCase())) {
     const { data: already, error: memberError } = await serviceClient
       .from("approver_group_members").select("group_id").eq("group_id", groupId ?? "00000000-0000-0000-0000-000000000000").eq("profile_id", callerId).maybeSingle();
     if (memberError) return internalError(request, memberError, "group members read");

@@ -92,7 +92,7 @@ export interface CallerContext {
 export const CONTEXT_SECONDS = 30;
 const contexts = new Map<string, { until: number; context: CallerContext }>();
 
-/** Forgets every kept context, so the next read asks the database. For the tests. */
+/** Forgets every kept context, so the next read asks the database: before a change, and in the tests. */
 export function forgetCallerContexts(): void {
   contexts.clear();
 }

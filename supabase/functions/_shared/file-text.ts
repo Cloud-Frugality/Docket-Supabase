@@ -66,24 +66,33 @@ function zipEntries(bytes: Uint8Array): ZipEntry[] | null {
   return entries;
 }
 
-// However small the file, a part unpacks to no more than this: a crafted zip can't fill the memory.
-const MAX_PART = 32 * 1024 * 1024;
+// However small the file, one read unpacks no more than this, all its parts together: a crafted zip (many
+// parts, or one part listed many times) can't fill the memory. A file with more is read as far as this goes.
+export const MAX_UNPACKED = 16 * 1024 * 1024;
 
-async function inflateRaw(data: Uint8Array): Promise<Uint8Array | null> {
+/** What one read may still unpack. */
+interface Budget {
+  left: number;
+}
+
+const newBudget = (): Budget => ({ left: MAX_UNPACKED });
+
+async function inflateRaw(data: Uint8Array, budget: Budget): Promise<Uint8Array | null> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     const reader = new Blob([data as BlobPart]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
-    while (total < MAX_PART) {
+    while (total < budget.left) {
       const { done, value } = await reader.read();
       if (done) break;
       chunks.push(value);
       total += value.length;
     }
-    if (total >= MAX_PART) await reader.cancel();
+    if (total >= budget.left) await reader.cancel();
   } catch {
     // Bytes after the end make it throw; what came out before still counts.
   }
+  budget.left = Math.max(0, budget.left - total);
   if (total === 0) return null;
   const out = new Uint8Array(total);
   let at = 0;
@@ -94,23 +103,39 @@ async function inflateRaw(data: Uint8Array): Promise<Uint8Array | null> {
   return out;
 }
 
-/** One part of a zip as text, or null when it isn't there or can't be read. */
-async function zipText(bytes: Uint8Array, entries: ZipEntry[], name: string): Promise<string | null> {
-  const entry = entries.find((e) => e.name === name);
+/** One part of a zip as text, or null when it isn't there or can't be read. Found by name, or given. */
+async function zipText(bytes: Uint8Array, entries: ZipEntry[], part: string | ZipEntry, budget: Budget): Promise<string | null> {
+  const entry = typeof part === "string" ? entries.find((e) => e.name === part) : part;
   if (!entry || u32(bytes, entry.offset) !== 0x04034b50) return null;
   const start = entry.offset + 30 + u16(bytes, entry.offset + 26) + u16(bytes, entry.offset + 28);
   const data = bytes.subarray(start, start + entry.size);
-  const out = entry.method === 0 ? data : entry.method === 8 ? await inflateRaw(data) : null;
+  let out: Uint8Array | null = null;
+  if (entry.method === 0) {
+    out = data.subarray(0, budget.left);
+    budget.left -= out.length;
+  } else if (entry.method === 8) {
+    out = await inflateRaw(data, budget);
+  }
   return out ? decode(out) : null;
 }
 
 /** The parts whose names match, in the order their numbers say (slide2 before slide10). */
-function numbered(entries: ZipEntry[], pattern: RegExp): string[] {
-  const number = (name: string) => Number(/(\d+)\.xml$/.exec(name)?.[1] ?? 0);
-  return entries.map((e) => e.name).filter((name) => pattern.test(name)).sort((a, b) => number(a) - number(b));
+function numbered(entries: ZipEntry[], pattern: RegExp): ZipEntry[] {
+  const number = (e: ZipEntry) => Number(/(\d+)\.xml$/.exec(e.name)?.[1] ?? 0);
+  return entries.filter((e) => pattern.test(e.name)).sort((a, b) => number(a) - number(b));
 }
 
 // ---------------------------------------------------------------- XML
+
+// The patterns here are written so they can't take long on a crafted file: a tag is matched as `<[^<>]*>`, and
+// an element is looked for only up to the last place it closes (`upTo`), so no opener is left with nowhere to
+// stop but the end. Otherwise many openers and no closer take time with the square of the file's size.
+
+/** The text up to and including the last `closer`, or nothing when it never closes. */
+export function upTo(text: string, closer: string): string {
+  const at = text.lastIndexOf(closer);
+  return at < 0 ? "" : text.slice(0, at + closer.length);
+}
 
 /** Character references read as the characters they stand for. */
 export function xmlUnescape(text: string): string {
@@ -127,36 +152,40 @@ function xmlWords(xml: string, paragraph: string): string {
   return xmlUnescape(
     xml
       .replace(new RegExp(`</${paragraph}>`, "g"), "\n")
-      .replace(/<(?:w:tab|text:tab)\b[^>]*\/>/g, "\t")
-      .replace(/<(?:w:br|a:br|text:line-break)\b[^>]*\/>/g, "\n")
-      .replace(/<[^>]*>/g, ""),
-  ).replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+      .replace(/<(?:w:tab|text:tab)\b[^<>]*\/>/g, "\t")
+      .replace(/<(?:w:br|a:br|text:line-break)\b[^<>]*\/>/g, "\n")
+      .replace(/<[^<>]*>/g, ""),
+  ).split("\n").map((line) => line.trimEnd()).join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+/** The words in a string's `<t>` runs, joined. */
+const runs = (xml: string) => xmlUnescape([...upTo(xml, "</t>").matchAll(/<t\b[^<>]*>([\s\S]*?)<\/t>/g)].map((m) => m[1]).join(""));
+
 /** A spreadsheet's sheets as lines of cells, a tab between each. */
-async function sheetsText(bytes: Uint8Array, entries: ZipEntry[]): Promise<string> {
+async function sheetsText(bytes: Uint8Array, entries: ZipEntry[], budget: Budget): Promise<string> {
   const shared: string[] = [];
-  const sharedXml = await zipText(bytes, entries, "xl/sharedStrings.xml");
-  for (const si of sharedXml?.match(/<si>[\s\S]*?<\/si>/g) ?? []) {
-    shared.push(xmlUnescape([...si.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((m) => m[1]).join("")));
-  }
-  const workbook = (await zipText(bytes, entries, "xl/workbook.xml")) ?? "";
-  const names = [...workbook.matchAll(/<sheet\b[^>]*\bname="([^"]*)"/g)].map((m) => xmlUnescape(m[1]));
+  const sharedXml = (await zipText(bytes, entries, "xl/sharedStrings.xml", budget)) ?? "";
+  for (const si of upTo(sharedXml, "</si>").matchAll(/<si>[\s\S]*?<\/si>/g)) shared.push(runs(si[0]));
+  const workbook = (await zipText(bytes, entries, "xl/workbook.xml", budget)) ?? "";
+  const names = [...workbook.matchAll(/<sheet\b[^<>]*\bname="([^"]*)"/g)].map((m) => xmlUnescape(m[1]));
   const out: string[] = [];
   const sheets = numbered(entries, /^xl\/worksheets\/sheet\d+\.xml$/);
   for (const [at, part] of sheets.entries()) {
-    const xml = (await zipText(bytes, entries, part)) ?? "";
+    if (budget.left === 0) break;
+    const xml = (await zipText(bytes, entries, part, budget)) ?? "";
     const rows: string[] = [];
-    for (const row of xml.match(/<row\b[\s\S]*?<\/row>/g) ?? []) {
+    for (const [row] of upTo(xml, "</row>").matchAll(/<row\b[\s\S]*?<\/row>/g)) {
       const cells: string[] = [];
-      for (const cell of row.match(/<c\b[^>]*?(?:\/>|>[\s\S]*?<\/c>)/g) ?? []) {
+      // Cells after the last that closes have no value, so leaving them out changes nothing.
+      for (const [cell] of upTo(row, "</c>").matchAll(/<c\b[^<>]*?(?:\/>|>[\s\S]*?<\/c>)/g)) {
         const type = /\bt="([^"]*)"/.exec(cell)?.[1];
-        const value = /<v>([\s\S]*?)<\/v>/.exec(cell)?.[1];
+        const value = /<v>([\s\S]*?)<\/v>/.exec(upTo(cell, "</v>"))?.[1];
         if (type === "s") cells.push(shared[Number(value)] ?? "");
-        else if (type === "inlineStr") cells.push(xmlUnescape([...cell.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((m) => m[1]).join("")));
+        else if (type === "inlineStr") cells.push(runs(cell));
         else cells.push(value === undefined ? "" : xmlUnescape(value));
       }
-      if (cells.some((c) => c !== "")) rows.push(cells.join("\t").replace(/\t+$/, ""));
+      while (cells.length && cells[cells.length - 1] === "") cells.pop();
+      if (cells.length) rows.push(cells.join("\t"));
     }
     out.push(`# ${names[at] ?? `Sheet ${at + 1}`}\n${rows.join("\n")}`);
   }
@@ -166,20 +195,22 @@ async function sheetsText(bytes: Uint8Array, entries: ZipEntry[]): Promise<strin
 async function officeText(bytes: Uint8Array, ending: string): Promise<FileText> {
   const entries = zipEntries(bytes);
   if (!entries) return no(UNREADABLE);
+  const budget = newBudget();
   if (ending === "docx") {
-    const xml = await zipText(bytes, entries, "word/document.xml");
+    const xml = await zipText(bytes, entries, "word/document.xml", budget);
     return xml === null ? no(UNREADABLE) : { ok: true, text: xmlWords(xml, "w:p") };
   }
-  if (ending === "xlsx") return { ok: true, text: await sheetsText(bytes, entries) };
+  if (ending === "xlsx") return { ok: true, text: await sheetsText(bytes, entries, budget) };
   if (ending === "pptx") {
     const slides: string[] = [];
     for (const [at, part] of numbered(entries, /^ppt\/slides\/slide\d+\.xml$/).entries()) {
-      slides.push(`# Slide ${at + 1}\n${xmlWords((await zipText(bytes, entries, part)) ?? "", "a:p")}`);
+      if (budget.left === 0) break;
+      slides.push(`# Slide ${at + 1}\n${xmlWords((await zipText(bytes, entries, part, budget)) ?? "", "a:p")}`);
     }
     return { ok: true, text: slides.join("\n\n").trim() };
   }
   // OpenDocument keeps everything in content.xml.
-  const xml = await zipText(bytes, entries, "content.xml");
+  const xml = await zipText(bytes, entries, "content.xml", budget);
   if (xml === null) return no(UNREADABLE);
   // A heading ends a line as a paragraph does, and a table's cells are kept apart.
   return { ok: true, text: xmlWords(xml.replace(/<\/text:h>/g, "</text:p>").replace(/<\/table:table-cell>/g, "\t"), "text:p") };
@@ -255,13 +286,28 @@ function bodyOf(raw: string, depth = 0): { plain: string; html: string } {
   return { plain: "", html: "" };
 }
 
+/** HTML without each `<name>...</name>` element, found one after another so an opener with no closer can't take long. */
+function withoutElement(html: string, name: string): string {
+  const open = new RegExp(`<${name}\\b`, "gi");
+  const close = new RegExp(`</${name}>`, "gi");
+  let out = "";
+  let at = 0;
+  for (let found = open.exec(html); found; found = open.exec(html)) {
+    close.lastIndex = open.lastIndex;
+    if (!close.exec(html)) break;
+    out += html.slice(at, found.index);
+    at = open.lastIndex = close.lastIndex;
+  }
+  return out + html.slice(at);
+}
+
 export function emailText(raw: string): string {
   const { headers } = splitMessage(raw);
   const top = ["from", "to", "cc", "date", "subject"]
     .filter((name) => headers.has(name))
     .map((name) => `${name[0].toUpperCase()}${name.slice(1)}: ${headers.get(name)}`);
   const { plain, html } = bodyOf(raw);
-  const text = plain || xmlUnescape(html.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, "").replace(/<br\s*\/?>|<\/p>|<\/div>/gi, "\n").replace(/<[^>]*>/g, ""));
+  const text = plain || xmlUnescape(withoutElement(withoutElement(html, "script"), "style").replace(/<br\s*\/?>|<\/p>|<\/div>/gi, "\n").replace(/<[^<>]*>/g, ""));
   return [...top, "", text.replace(/\r\n/g, "\n").trim()].join("\n").trim();
 }
 
@@ -272,15 +318,16 @@ export function emailText(raw: string): string {
  * deflated and put in base64. Those are unpacked in place; one that won't unpack is left as it was.
  */
 export async function drawioText(xml: string): Promise<string> {
+  const budget = newBudget();
   const parts: string[] = [];
   let last = 0;
-  for (const match of xml.matchAll(/(<diagram\b[^>]*>)([\s\S]*?)(<\/diagram>)/g)) {
+  for (const match of upTo(xml, "</diagram>").matchAll(/(<diagram\b[^<>]*>)([\s\S]*?)(<\/diagram>)/g)) {
     const inside = match[2].trim();
     let unpacked: string | null = null;
     if (inside && !inside.startsWith("<")) {
       try {
         const packed = Uint8Array.from(atob(inside), (ch) => ch.charCodeAt(0));
-        const out = await inflateRaw(packed);
+        const out = budget.left > 0 ? await inflateRaw(packed, budget) : null;
         if (out) unpacked = decodeURIComponent(decode(out));
       } catch {
         unpacked = null;

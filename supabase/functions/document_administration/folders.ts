@@ -3,7 +3,7 @@
 import { internalError, jsonResponse } from "../_shared/http.ts";
 import { callerLevel, LEVEL_ALL } from "../_shared/permissions.ts";
 import { isUuid } from "../_shared/validation.ts";
-import { folderDeleteRefusal, folderFilesMoveRefusal, folderFilesRefusal, folderMoveRefusal, parseFolderName } from "../_shared/document-folders.ts";
+import { folderDeleteRefusal, folderFilesMoveRefusal, folderFilesRefusal, folderMoveRefusal, folderTreeRefusal, parseFolderName } from "../_shared/document-folders.ts";
 import { addTemplateFolders } from "../_shared/folder-template-apply.ts";
 import { checkFormAnswers } from "../_shared/form-field-sets.ts";
 import { standardFromRow, standardToRow } from "../_shared/form-fields.ts";
@@ -11,7 +11,7 @@ import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
 import { checkOutRefusal, liveCheckout } from "../_shared/document-checkout.ts";
 import { clashOf, handleRemovalCheck } from "../_shared/document-handlers.ts";
-import { placeFor } from "../_shared/document-access-load.ts";
+import { placeFor, placesFor } from "../_shared/document-access-load.ts";
 import { LEAVES_RESTRICTION, LEAVING_RESTRICTION, leavesRestriction } from "../_shared/document-access.ts";
 import { logDocumentEvent } from "../_shared/document-events-log.ts";
 import { audited } from "../_shared/audit-guard.ts";
@@ -328,6 +328,13 @@ export async function handleDeleteFolder(ctx: MutationContext): Promise<Response
   const tree = await selectAllRows(() => serviceClient.from("document_folders").select("id").contains("path", [folder.id]).order("id"));
   if (tree.error) return internalError(request, tree.error, "read folder contents");
   const treeIds = tree.data.map((row) => String(row.id));
+  // Every folder under it goes too, so each must be one the caller could delete alone: seen, and Can edit there.
+  const under = treeIds.filter((id) => id !== folder.id);
+  const places = await selectForIds(under, (chunk) =>
+    placesFor(serviceClient, callerId).eq("kind", "folder").in("id", chunk).order("id"));
+  if (places.error) return internalError(request, places.error, "read folder contents");
+  const treeRefusal = folderTreeRefusal(places.data.map((p) => ({ seen: p.seen === true, canEdit: p.can_edit === true })));
+  if (treeRefusal) return jsonResponse({ error: treeRefusal }, request, 403);
   const files = await selectForIds(treeIds, (chunk) =>
     serviceClient.from("files").select("id").in("folder_id", chunk).is("archived_at", null).order("id"));
   if (files.error) return internalError(request, files.error, "read folder contents");

@@ -4,7 +4,7 @@
 import type { ServiceClient } from "./service-client.ts";
 import { storedFields, type CategoryField } from "./document-fields.ts";
 import {
-  effectiveFields, limitsInForce, parseRecordAnswers, standardOn, storedLimits, storedSettings, type FormKind, type StandardLimits,
+  effectiveFields, limitsInForce, parseRecordAnswers, standardOn, storedLimits, storedSettings, teamOnlyKeys, type FormKind, type StandardLimits,
   type StandardSetting,
 } from "./form-fields.ts";
 import { loadOrgLocale } from "./organisation-locale.ts";
@@ -97,15 +97,24 @@ export async function checkFormAnswers(
   const parsed = parseRecordAnswers(kind, { ...sets, fields }, own, { standard, custom: sent.custom }, stored, limits);
   if (!parsed.ok) return parsed;
   if (parsed.custom) {
-    const taken = await takenAnswer(serviceClient, kind, fields, parsed.custom, selfId);
+    const taken = await takenAnswer(serviceClient, kind, fields, parsed.custom, selfId, { teamId, teamKeys: teamOnlyKeys(sets.organisation, sets.team) });
     if (taken) return { ok: false, error: taken };
   }
   return parsed;
 }
 
+/** Where a unique answer must be unique: a team's own field (`teamKeys`) within `teamId`, a file's field within
+ *  its category. Left out, the whole organisation. */
+export interface AnswerScope {
+  teamId?: string | null;
+  teamKeys?: readonly string[];
+  categoryId?: string | null;
+}
+
 /**
  * Why these answers can't be kept, when one is to a unique field and another client, engagement, folder or file
- * already has it; else null. `selfId` is the record itself (a file's is its file id). Throws on a database error.
+ * already has it; else null. `selfId` is the record itself (a file's is its file id). Only records whose form has
+ * the field count (`scope`), so a refusal says nothing about another team's answers. Throws on a database error.
  */
 export async function takenAnswer(
   serviceClient: ServiceClient,
@@ -113,15 +122,31 @@ export async function takenAnswer(
   fields: readonly CategoryField[],
   values: Readonly<Record<string, string>>,
   selfId: string | null,
+  scope: AnswerScope = {},
 ): Promise<string | null> {
   for (const field of fields) {
     const value = values[field.key];
     if (!field.unique || !value) continue;
-    const { data, error } = await serviceClient.rpc("custom_answer_taken", { p_where: where, p_key: field.key, p_value: value, p_self: selfId });
+    const { data, error } = await serviceClient.rpc("custom_answer_taken", {
+      p_where: where,
+      p_key: field.key,
+      p_value: value,
+      p_self: selfId,
+      p_team: scope.teamId && scope.teamKeys?.includes(field.key) ? scope.teamId : null,
+      p_category: scope.categoryId ?? null,
+    });
     if (error) throw error;
     if (data === true) return `"${field.label}" must be unique, and "${value}" is already used.`;
   }
   return null;
+}
+
+/** The scope of a file's unique answers: its category, and its team for the team's own fields on that category.
+ *  Throws on a database error. */
+export async function fileAnswerScope(serviceClient: ServiceClient, teamId: string | null, categoryId: string | null): Promise<AnswerScope> {
+  if (!categoryId) return {};
+  const sets = await loadFormFields(serviceClient, "category", teamId, categoryId);
+  return { teamId, teamKeys: teamOnlyKeys(sets.organisation, sets.team), categoryId };
 }
 
 /** One team's additions to each category, by category id. Throws on a database error. */

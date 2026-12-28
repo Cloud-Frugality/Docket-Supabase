@@ -18,6 +18,15 @@ export async function queueJob(
   return String(data.id);
 }
 
+/** How many jobs of a kind someone has queued or running. Throws when it can't be read. */
+export async function waitingJobs(serviceClient: ServiceClient, createdBy: string, kind: JobKind): Promise<number> {
+  const { count, error } = await serviceClient
+    .from("jobs").select("id", { count: "exact", head: true })
+    .eq("created_by", createdBy).eq("kind", kind).in("state", ["queued", "running"]);
+  if (error) throw error;
+  return count ?? 0;
+}
+
 const LIST_COLUMNS = "id, kind, state, progress_done, progress_total, payload, error, created_at, finished_at";
 
 /** The caller's own jobs of the last week, newest first. */

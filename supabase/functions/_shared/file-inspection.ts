@@ -64,8 +64,10 @@ function matchesAt(hay: Uint8Array, needle: Uint8Array, at: number): boolean {
 
 /** Where `needle` first is at or after `from`, before `end`; -1 when it isn't. */
 function find(hay: Uint8Array, needle: Uint8Array, from = 0, end = hay.length): number {
-  // The built-in search finds the first byte quickly; the rest is checked by hand.
-  for (let at = hay.indexOf(needle[0], from); at >= 0 && at + needle.length <= end; at = hay.indexOf(needle[0], at + 1)) {
+  // The built-in search finds the first byte quickly; the rest is checked by hand. It looks no further than
+  // `end`, or a short search repeated through a file would read to its end every time.
+  const room = end < hay.length ? hay.subarray(0, end) : hay;
+  for (let at = room.indexOf(needle[0], from); at >= 0 && at + needle.length <= end; at = room.indexOf(needle[0], at + 1)) {
     if (matchesAt(hay, needle, at)) return at;
   }
   return -1;
@@ -75,8 +77,8 @@ const latin1 = (bytes: Uint8Array) => new TextDecoder("latin1").decode(bytes);
 const u16 = (b: Uint8Array, at: number) => b[at] | (b[at + 1] << 8);
 const u32 = (b: Uint8Array, at: number) => (b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)) >>> 0;
 
-/** Unpacks compressed bytes, up to a limit. Null when nothing could be read. */
-async function inflate(data: Uint8Array, format: "deflate" | "deflate-raw", limit: number): Promise<Uint8Array | null> {
+/** Unpacks compressed bytes, up to a limit. Null when nothing could be read, or with `whole` when the data breaks off or is damaged. */
+async function inflate(data: Uint8Array, format: "deflate" | "deflate-raw", limit: number, whole = false): Promise<Uint8Array | null> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
@@ -89,7 +91,8 @@ async function inflate(data: Uint8Array, format: "deflate" | "deflate-raw", limi
     }
     if (total >= limit) await reader.cancel();
   } catch {
-    // Bytes after the end of the data make it throw; what came out before still counts.
+    // Bytes after the end of the data make it throw; what came out before still counts, unless it all has to.
+    if (whole) return null;
   }
   if (total === 0) return null;
   const out = new Uint8Array(total);
@@ -243,14 +246,97 @@ const MAX_NESTING = 3;
 // The folder an Office file keeps its main part in, by the end of its name.
 const OFFICE_FOLDER: Record<string, string> = { docx: "word/", xlsx: "xl/", pptx: "ppt/", vsdx: "visio/" };
 
-// The header of the older Office container, and what one holding a locked file calls it.
+// The header of the older Office container.
 const OLE = Uint8Array.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
-const ENCRYPTED_PACKAGE = utf16("EncryptedPackage");
 
-async function inspectZip(bytes: Uint8Array, ending: string): Promise<Finding[]> {
+/** Every value a tag gives an attribute of this name, with any prefix and in any case. */
+function attributeValues(tag: string, name: string): string[] {
+  return [...tag.matchAll(new RegExp(`\\s(?:[\\w.-]{1,64}:)?${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "gi"))].map((m) => xmlPlain(m[1] ?? m[2]));
+}
+
+/** What one relationship brings in that it should not. */
+function relationshipFindings(relationship: string): Finding[] {
+  const found: Finding[] = [];
+  const plain = xmlPlain(relationship);
+  // Every Target and Type in the tag is read, so one Office reads can't hide behind one it ignores.
+  const types = attributeValues(relationship, "Type");
+  const link = types.length > 0 && types.every((type) => /\/hyperlink$/i.test(type.trim()));
+  for (const address of attributeValues(relationship, "Target")) {
+    if (FETCHED_KIND.test(plain) && isElsewhere(address)) found.push("template");
+    // Only one kept outside the document: a part inside it is named with a single slash. A link to click fetches nothing.
+    if (/TargetMode\s*=\s*["']External/i.test(plain) && !link && isOtherComputer(address)) found.push("template");
+  }
+  if (/macrosheet["']/i.test(plain)) found.push("macros");
+  return found;
+}
+
+/** Where a link inside a package leads, as the name of a part in lower case: from `folder`, unless it starts at the top. */
+function partName(folder: string, target: string): string {
+  let path = target.replaceAll("\\", "/");
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // A stray % is read as it is.
+  }
+  const pieces: string[] = [];
+  for (const piece of (path.startsWith("/") ? path : folder + path).split("/")) {
+    if (piece === "..") pieces.pop();
+    else if (piece !== "" && piece !== ".") pieces.push(piece);
+  }
+  return pieces.join("/").toLowerCase();
+}
+
+// The longest an OpenDocument tag may run on, and the most of its text that is read.
+const MAX_OPEN_TAG = 1024 * 1024;
+const MAX_TEXT_READ = 256 * 1024 * 1024;
+
+/**
+ * A zip part's text a piece at a time, so a large spreadsheet is never held whole. Each piece stops before its
+ * last "<", so a tag is never cut in two. False when it can't be read or runs past what is left to read.
+ */
+async function zipPieces(bytes: Uint8Array, entry: ZipEntry, budget: { left: number }, use: (piece: string) => void): Promise<boolean> {
+  if (!matchesAt(bytes, PK_FILE, entry.offset) || (entry.method !== 0 && entry.method !== 8)) return false;
+  const start = entry.offset + 30 + u16(bytes, entry.offset + 26) + u16(bytes, entry.offset + 28);
+  const stored = new Blob([bytes.subarray(start, start + entry.size) as BlobPart]).stream();
+  const reader = (entry.method === 8 ? stored.pipeThrough(new DecompressionStream("deflate-raw")) : stored).getReader();
+  let carry = "";
+  try {
+    for (let next = await reader.read(); !next.done; next = await reader.read()) {
+      budget.left -= next.value.length;
+      const text = carry + latin1(next.value);
+      const cut = Math.max(0, text.lastIndexOf("<"));
+      use(text.slice(0, cut));
+      carry = text.slice(cut);
+      if (budget.left < 0 || carry.length > MAX_OPEN_TAG) {
+        await reader.cancel();
+        return false;
+      }
+    }
+  } catch {
+    return false;
+  }
+  use(carry);
+  return true;
+}
+
+// In OpenDocument a link is an attribute (xlink:href, under any prefix) of the element it belongs to.
+const ODF_LINK = /<((?:[\w.-]{1,64}:)?[\w.-]{1,128})|\s[\w.-]{1,64}:href\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/g;
+// The elements that bring something in to show as part of the document, as a relationship's object, frame or sub-document does.
+const ODF_FETCHED = /^(object|object-ole|floating-frame|section-source|plugin|applet|table-source)$/;
+
+/** `depth` counts the documents it is imported inside, and `budget` is what is left to read of the whole upload. */
+async function inspectZip(bytes: Uint8Array, ending: string, depth = 0, budget = { left: MAX_OBJECTS_READ }): Promise<Finding[]> {
   const entries = zipEntries(bytes);
-  // A password-protected Office file is not a zip at all: it is the older container with the locked file inside.
-  if (!entries) return [matchesAt(bytes, OLE, 0) && find(bytes, ENCRYPTED_PACKAGE) >= 0 ? "locked" : "mismatch"];
+  if (!entries) {
+    if (!matchesAt(bytes, OLE, 0)) return ["mismatch"];
+    // A password-protected Office file is not a zip at all: it is the older container with the locked file in a
+    // stream at its top, beside how it was locked. Anything else is an older Office file under a newer name, read as one too.
+    const file = compound(bytes);
+    const atTop = (name: string) => file?.entries.some((e) => e.type === 2 && e.parent === 0 && e.name === name) ?? false;
+    return atTop("EncryptionInfo") && atTop("EncryptedPackage") ? ["locked"] : ["mismatch", ...(await inspectOle(bytes, "", depth, budget))];
+  }
+  // Real parts never share bytes, so together they are smaller than the file. Parts laid over each other would be unpacked again and again.
+  if (entries.reduce((sum, e) => sum + e.size, 0) > bytes.length) return ["unreadable"];
   const names = entries.map((e) => e.name);
   const found: Finding[] = [];
   const office = OFFICE_FOLDER[ending];
@@ -268,30 +354,18 @@ async function inspectZip(bytes: Uint8Array, ending: string): Promise<Finding[]>
     if (names.some((n) => n.startsWith("Basic/") || n.startsWith("Scripts/"))) found.push("macros");
   }
   if (names.some((n) => PROGRAM.test(n))) found.push("program");
-  // A program can also be wrapped as a packaged object, which Office shows as an icon to double-click.
-  // An embedded PDF or spreadsheet is wrapped the same way and is fine: only a program's name counts.
-  // Every embedded object is read, whatever it is called, since its name is the document's to choose.
-  let objectsLeft = MAX_OBJECTS_READ;
-  for (const object of entries.filter((e) => /embeddings\/[^/]+$/i.test(e.name))) {
-    const read = objectsLeft > 0 ? await zipBytes(bytes, object, Math.min(MAX_OBJECT_READ, objectsLeft)) : null;
-    if (read === null || read.cut) {
-      // Too much to read, or packed in a way that can't be opened: it can't be said to be clean.
-      if (objectsLeft <= 0 || read?.cut) {
-        found.push("unreadable");
-        break;
-      }
-      continue;
-    }
-    objectsLeft -= read.data.length;
-    if (namesProgram(read.data)) found.push("program");
-  }
+  // The parts that are embedded objects, and the ones Word imports as text as it opens (altChunks), as the
+  // relationships and links name them: Office finds them that way, whatever folder they are in.
+  const objects = new Set<string>();
+  const chunks = new Set<string>();
   // A file can name a template, a linked object, a frame or a sub-document to
   // fetch as it opens, which is how a clean-looking file brings macros or an
   // exploit in. Only one fetched from elsewhere counts: most documents name a
   // template on the author's own disk, which does nothing anywhere else, and
   // a link to a web page fetches nothing until it is clicked.
   let relsLeft = MAX_RELS_READ;
-  for (const part of entries.filter((e) => e.name.endsWith(".rels"))) {
+  // Office reads part names in any case.
+  for (const part of entries.filter((e) => /\.rels$/i.test(e.name))) {
     const read = relsLeft > 0 ? await zipBytes(bytes, part, relsLeft) : null;
     if (read === null || read.cut) {
       found.push("unreadable");
@@ -305,15 +379,136 @@ async function inspectZip(bytes: Uint8Array, ending: string): Promise<Finding[]>
       found.push("unreadable");
       continue;
     }
+    // A .rels file sits in _rels beside the part it is about, and its targets start from that part's folder.
+    const rels = part.name.toLowerCase().lastIndexOf("_rels/");
+    const folder = rels >= 0 ? part.name.slice(0, rels) : part.name.slice(0, part.name.lastIndexOf("/") + 1);
     for (const relationship of relationships) {
-      const target = /\bTarget\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(relationship);
-      const plain = xmlPlain(relationship);
-      const address = xmlPlain(target?.[1] ?? target?.[2] ?? "");
-      if (FETCHED_KIND.test(plain) && isElsewhere(address)) found.push("template");
-      // Only one kept outside the document: a part inside it is named with a single slash.
-      else if (/TargetMode\s*=\s*["']External/i.test(plain) && !/\/hyperlink["']/i.test(plain) && isOtherComputer(address)) found.push("template");
-      if (/macrosheet["']/i.test(plain)) found.push("macros");
+      found.push(...relationshipFindings(relationship));
+      const types = attributeValues(relationship, "Type").map((type) => type.trim());
+      for (const target of attributeValues(relationship, "Target")) {
+        if (types.some((type) => /\/(oleObject|package)$/i.test(type))) objects.add(partName(folder, target));
+        if (types.some((type) => /\/aFChunk$/i.test(type))) chunks.add(partName(folder, target));
+      }
     }
+  }
+  if (!office) {
+    // OpenDocument has no relationship files: its links are in its content and styles, held to the same rules.
+    const textLeft = { left: MAX_TEXT_READ };
+    for (const part of entries.filter((e) => /(^|\/)(content|styles)\.xml$/i.test(e.name))) {
+      const folder = part.name.slice(0, part.name.lastIndexOf("/") + 1);
+      const read = await zipPieces(bytes, part, textLeft, (piece) => {
+        // A tag is never cut in two, so a link's element is always in the same piece.
+        if (!piece.includes(":href")) return;
+        let element = "";
+        for (const m of piece.matchAll(ODF_LINK)) {
+          if (m[1] !== undefined) {
+            element = m[1].slice(m[1].indexOf(":") + 1);
+            continue;
+          }
+          const target = xmlPlain(m[2] ?? m[3]);
+          // A link the reader clicks fetches nothing until then.
+          if (element === "a") continue;
+          if ((ODF_FETCHED.test(element) && isElsewhere(target)) || isOtherComputer(target)) found.push("template");
+          else if (element === "object-ole") objects.add(partName(folder, target));
+        }
+      });
+      if (!read) found.push("unreadable");
+    }
+  }
+  // A program can also be wrapped as a packaged object, which Office shows as an icon to double-click.
+  // An embedded PDF or spreadsheet is wrapped the same way and is fine: only a program's name counts.
+  // Every embedded object is read, whatever it is called, since its name is the document's to choose.
+  for (const object of entries.filter((e) => /embeddings\/[^/]+$/i.test(e.name) || objects.has(e.name.toLowerCase()))) {
+    const read = budget.left > 0 ? await zipBytes(bytes, object, Math.min(MAX_OBJECT_READ, budget.left)) : null;
+    if (read === null || read.cut) {
+      // Too much to read, or packed in a way that can't be opened: it can't be said to be clean.
+      if (budget.left <= 0 || read?.cut) {
+        found.push("unreadable");
+        break;
+      }
+      continue;
+    }
+    budget.left -= read.data.length;
+    if (namesProgram(read.data)) found.push("program");
+    // An older Office file embedded whole is opened as one, so a macro project in it is found; a newer one names its own.
+    if (matchesAt(read.data, OLE, 0)) found.push(...(await inspectOle(read.data, "", depth + 1, budget)).filter((f) => f !== "mismatch"));
+    else if (zipEntries(read.data)?.some((e) => /vbaProject|vbaData|macrosheets?\//i.test(e.name))) found.push("macros");
+  }
+  // Text Word imports into the document as it opens, checked as it would be on its own.
+  for (const chunk of entries.filter((e) => chunks.has(e.name.toLowerCase()))) {
+    const read = budget.left > 0 ? await zipBytes(bytes, chunk, Math.min(MAX_OBJECT_READ, budget.left)) : null;
+    if (read === null || read.cut) {
+      found.push("unreadable");
+      continue;
+    }
+    budget.left -= read.data.length;
+    found.push(...(await chunkFindings(read.data, depth, budget)));
+  }
+  return found;
+}
+
+// What a web page names in its tags and its style, any of which may be fetched as it is drawn.
+const PAGE_ADDRESS = /=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))|url\(\s*["']?([^"')\s]*)/gi;
+
+/** Text Word imports into a document as it opens (an altChunk): rich text, another Word document, or a web page. */
+async function chunkFindings(data: Uint8Array, depth: number, budget: { left: number }): Promise<Finding[]> {
+  if (depth >= MAX_NESTING) return ["unreadable"];
+  if (/^\s*\{\\rtf/.test(head(data, 64))) return findings(data.subarray(data.indexOf(0x7b)), "imported.rtf");
+  if (zipEntries(data)) return (await inspectZip(data, "docx", depth + 1, budget)).filter((f) => f !== "mismatch");
+  // A web page, on its own or as an MHT with its parts packed in base64 or quoted-printable.
+  const page = latin1(data);
+  const parts = mailParts(page);
+  if (!parts) return ["unreadable"];
+  const texts = [page];
+  for (const part of parts) {
+    const encoding = /^content-transfer-encoding:\s*(base64|quoted-printable)/im.exec(part.head)?.[1].toLowerCase();
+    const unpacked = encoding ? mailBytes(part.body, encoding) : null;
+    if (unpacked) texts.push(latin1(unpacked));
+  }
+  const found: Finding[] = [];
+  if (texts.some((text) => /editdata\.mso/i.test(text))) found.push("macros");
+  // Anything it names on another computer counts, a link included: Word fetches a page's pictures and frames as
+  // it imports it, and a link can't be told apart from those here.
+  for (const text of texts) {
+    for (const m of text.matchAll(PAGE_ADDRESS)) if (isOtherComputer(xmlPlain(m[1] ?? m[2] ?? m[3] ?? m[4]))) found.push("template");
+  }
+  return found;
+}
+
+/**
+ * An Office document saved as XML, which opens in Word or Excel, held to the rules its zip form is as far as
+ * one file carries them. Any other XML is only data.
+ */
+async function inspectOfficeXml(bytes: Uint8Array): Promise<Finding[]> {
+  const text = textOf(bytes);
+  if (!/<\?mso-application\b/i.test(text)) return [];
+  const found: Finding[] = [];
+  // It can carry a macro project as any Word file can.
+  if (/vbaProject|vbaData|macrosPresent\s*=\s*["']yes|editdata\.mso/i.test(xmlPlain(text))) found.push("macros");
+  // A whole package in one file keeps its relationships as the zip does, and Word 2003's own XML names its template itself.
+  const relationships = relationshipTags(text);
+  if (!relationships) found.push("unreadable");
+  for (const relationship of relationships ?? []) found.push(...relationshipFindings(relationship));
+  for (const m of text.matchAll(/<(?:[\w.-]{1,64}:)?attachedTemplate\b([^<>]*)/gi)) {
+    if (attributeValues(m[1], "val").some(isElsewhere)) found.push("template");
+  }
+  // Its parts travel inside it in base64: one named as a program, or an older Office file, which is how an
+  // embedded object or a packaged program is kept, is checked as it would be in the zip.
+  for (const m of text.matchAll(/<(?:[\w.-]{1,64}:)?part\b([^<>]*)/gi)) {
+    if (attributeValues(m[1], "name").some(isProgramName)) found.push("program");
+  }
+  const budget = { left: MAX_OBJECTS_READ };
+  for (const m of text.matchAll(/<(?:[\w.-]{1,64}:)?binaryData\b[^<>]*>([^<]*)/gi)) {
+    // An older Office file starts 0M8R4KGx in base64.
+    if (!/^\s*0M8R4KGx/.test(m[1])) continue;
+    const data = budget.left > 0 ? mailBytes(m[1], "base64") : null;
+    if (!data) {
+      found.push("unreadable");
+      continue;
+    }
+    budget.left -= data.length;
+    if (namesProgram(data)) found.push("program");
+    found.push(...(await inspectOle(data, "", 1, budget)).filter((f) => f !== "mismatch"));
   }
   return found;
 }
@@ -374,11 +569,14 @@ function compound(bytes: Uint8Array): Compound | null {
     const at = sectorAt(table) + 4 * (sector % (sectorSize / 4));
     return at + 4 <= bytes.length ? u32(bytes, at) : NOTHING;
   };
-  /** The sectors of a chain, in order, up to `most` of them. Null when it leads outside the file. */
+  /** The sectors of a chain, in order, up to `most` of them. Null when it leads outside the file or back on itself. */
   const chain = (start: number, most: number): number[] | null => {
     const list: number[] = [];
+    // A chain that comes round to a sector again would repeat it for ever: a tiny file read as a huge one.
+    const seen = new Set<number>();
     for (let sector = start; sector < NO_SECTOR && list.length < most; sector = next(sector)) {
-      if (sectorAt(sector) >= bytes.length) return null;
+      if (sectorAt(sector) >= bytes.length || seen.has(sector)) return null;
+      seen.add(sector);
       list.push(sector);
     }
     return list;
@@ -444,10 +642,13 @@ function compound(bytes: Uint8Array): Compound | null {
       return list && list.length * sectorSize >= size ? { data: gather(list, size), cut } : null;
     }
     const packed = smallStream();
-    if (!packed) return null;
+    // A small stream can't be larger than the area it is packed in, nor come back to a piece it has had.
+    if (!packed || size > packed.length) return null;
     const out = new Uint8Array(size);
+    const seen = new Set<number>();
     for (let piece = entry.start, at = 0; at < size; at += 64) {
-      if (piece >= NO_SECTOR || piece * 64 >= packed.length || piece * 4 + 4 > smallTable.length) return null;
+      if (piece >= NO_SECTOR || piece * 64 >= packed.length || piece * 4 + 4 > smallTable.length || seen.has(piece)) return null;
+      seen.add(piece);
       out.set(packed.subarray(piece * 64, piece * 64 + Math.min(64, size - at)), at);
       piece = u32(smallTable, piece * 4);
     }
@@ -495,7 +696,8 @@ async function presentationObjects(deck: Uint8Array, budget: { left: number }): 
   return objects;
 }
 
-async function inspectOle(bytes: Uint8Array, ending: string, depth = 0): Promise<Finding[]> {
+/** `budget` is what is left to read of the whole upload, shared with everything it is nested in. */
+async function inspectOle(bytes: Uint8Array, ending: string, depth = 0, budget = { left: MAX_OBJECTS_READ }): Promise<Finding[]> {
   if (!matchesAt(bytes, OLE, 0)) return ["mismatch"];
   if (depth > MAX_NESTING) return ["unreadable"];
   const file = compound(bytes);
@@ -504,15 +706,16 @@ async function inspectOle(bytes: Uint8Array, ending: string, depth = 0): Promise
   const found: Finding[] = [];
   const streams = file.entries.filter((e) => e.type === 2);
   const named = (name: string) => streams.filter((e) => e.name.toLowerCase() === name.toLowerCase());
-  const budget = { left: MAX_OBJECTS_READ };
   /** A stream read whole, within what is left to read. Too much, or broken, and the file can't be checked. */
   const whole = (entry: OleEntry, most = MAX_OBJECT_READ): Uint8Array | null => {
-    const got = budget.left > 0 ? file.read(entry, Math.min(most, budget.left)) : null;
+    const limit = Math.min(most, budget.left);
+    const got = limit > 0 ? file.read(entry, limit) : null;
+    // Spent whether it reads or not, so many entries naming one broken or oversized stream can't be tried for free.
+    budget.left -= Math.max(0, Math.min(entry.size, limit));
     if (!got || got.cut) {
       found.push("unreadable");
       return null;
     }
-    budget.left -= got.data.length;
     return got.data;
   };
 
@@ -539,7 +742,7 @@ async function inspectOle(bytes: Uint8Array, ending: string, depth = 0): Promise
     const deck = whole(entry, MAX_OBJECTS_READ);
     for (const object of deck ? await presentationObjects(deck, budget) : []) {
       if (!object) found.push("unreadable");
-      else if (matchesAt(object, OLE, 0)) found.push(...(await inspectOle(object, "", depth + 1)).filter((f) => f !== "mismatch"));
+      else if (matchesAt(object, OLE, 0)) found.push(...(await inspectOle(object, "", depth + 1, budget)).filter((f) => f !== "mismatch"));
       else if (namesProgram(object)) found.push("program");
     }
   }
@@ -559,7 +762,7 @@ async function inspectOle(bytes: Uint8Array, ending: string, depth = 0): Promise
       if (/\.(msg|eml)$/i.test(plain.trim())) {
         const data = streams.find((e) => e.parent === entry.parent && /^__substg1\.0_37010102$/i.test(e.name));
         const inner = data ? whole(data) : null;
-        if (inner) found.push(...(await inspectMail(inner, depth + 1)));
+        if (inner) found.push(...(await inspectMail(inner, depth + 1, budget)));
       }
     }
     // A message embedded as an object sits in a storage inside the attachment; its own attachments are in the
@@ -587,7 +790,9 @@ const DICT_START = ascii("<<");
 
 /** The names (/Like /This) between two points, with #xx escapes read as the characters they stand for. */
 function plainNames(bytes: Uint8Array, from: number, end: number, into: Set<string>): void {
-  for (let at = bytes.indexOf(0x2f, from); at >= 0 && at < end; at = bytes.indexOf(0x2f, at + 1)) {
+  // Searched only up to `end`, as this runs between every pair of strings.
+  const room = bytes.subarray(0, end);
+  for (let at = room.indexOf(0x2f, from); at >= 0; at = room.indexOf(0x2f, at + 1)) {
     let name = "";
     for (let i = at + 1; i < end && name.length < 16 && !PDF_NAME_END.has(bytes[i]); i++) {
       if (bytes[i] === 0x23 && i + 2 < end) {
@@ -692,8 +897,47 @@ async function inflateStream(data: Uint8Array, limit: number): Promise<Uint8Arra
   let end = data.length;
   if (data[end - 1] === 10) end--;
   if (data[end - 1] === 13) end--;
-  const trimmed = end < data.length ? await inflate(data.subarray(0, end), "deflate", limit) : null;
-  return trimmed ?? await inflate(data, "deflate", limit);
+  // Packed data that breaks off counts as none: a reader that goes by /Length may unpack more of it than we can.
+  const trimmed = end < data.length ? await inflate(data.subarray(0, end), "deflate", limit, true) : null;
+  return trimmed ?? await inflate(data, "deflate", limit, true);
+}
+
+/** Where a stream's data ends by its /Length, when that is a number in its dictionary and "endstream" follows it; -1 otherwise. */
+function lengthEnd(bytes: Uint8Array, dictionary: number, stream: number, start: number): number {
+  const length = /\/Length\s+(\d{1,10})(?![\d\s]*R)/.exec(latin1(bytes.subarray(dictionary, stream)))?.[1];
+  if (length === undefined) return -1;
+  const stop = start + Number(length);
+  let after = stop;
+  while (after < bytes.length && after - stop < 16 && PDF_SPACE.has(bytes[after])) after++;
+  return matchesAt(bytes, END_STREAM, after) ? stop : -1;
+}
+
+// What a reader may unpack a stream with. Only FlateDecode (Fl for short) is unpacked here.
+const PDF_FILTERS = new Set([
+  "FlateDecode", "Fl", "ASCIIHexDecode", "AHx", "ASCII85Decode", "A85", "LZWDecode", "LZW", "RunLengthDecode", "RL",
+  "CCITTFaxDecode", "CCF", "JBIG2Decode", "DCTDecode", "DCT", "JPXDecode", "Crypt",
+]);
+
+/**
+ * How many times packed objects are deflated, by every /Filter between `from` and their stream, so one put
+ * there to mislead is counted too. Null when one asks for a filter that isn't unpacked here, or they disagree.
+ */
+function pdfInflations(bytes: Uint8Array, from: number, stream: number): number | null {
+  const text = latin1(bytes.subarray(from, stream)).replace(/#([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+  let times: number | undefined;
+  for (const m of text.matchAll(/\/Filter(?![^\s/[\]<>(){}%])\s*(\[[^\]]*\]|\/[^\s/[\]<>(){}%]*|\d+\s+\d+\s+R)?/g)) {
+    const value = m[1];
+    if (value === undefined) continue;
+    const names = [...value.matchAll(/\/([^\s/[\]<>(){}%]*)/g)].map((n) => n[1]);
+    // Kept in another object, or a list with more than names in it: can't be followed here.
+    if (/^\d/.test(value) || (value.startsWith("[") && value.slice(1, -1).replace(/\/[^\s/[\]<>(){}%]*/g, "").trim())) return null;
+    // A password handler's or a signature's /Filter is not a stream's.
+    if (value.startsWith("/") && !PDF_FILTERS.has(names[0])) continue;
+    if (!names.every((name) => name === "FlateDecode" || name === "Fl")) return null;
+    if (times !== undefined && times !== names.length) return null;
+    times = names.length;
+  }
+  return times ?? 0;
 }
 
 async function inspectPdf(bytes: Uint8Array): Promise<Finding[]> {
@@ -720,32 +964,35 @@ async function inspectPdf(bytes: Uint8Array): Promise<Finding[]> {
     for (const name of before) names.add(name);
     if (stream < 0) break;
     const start = stream + (bytes[stream + 6] === 13 ? 8 : 7);
-    const stop = find(bytes, END_STREAM, start);
+    const dictionary = dictionaryStart(bytes, at, stream);
+    // The data runs for its /Length, as a reader takes it, so the word "endstream" inside it ends nothing.
+    const byLength = lengthEnd(bytes, dictionary, stream, start);
+    const stop = byLength >= 0 ? byLength : find(bytes, END_STREAM, start);
     if (stop < 0) return ["unreadable"];
     // What kind of stream it is. Read as names, so one written in escapes (/Obj#53tm) is still seen for
     // what it is. One that doesn't say it holds objects but is laid out as one (/N and /First) is read as one too.
     const own = new Set<string>();
-    pdfNames(bytes, dictionaryStart(bytes, at, stream), stream, own);
+    pdfNames(bytes, dictionary, stream, own);
     if (before.has("ObjStm") || (own.has("N") && own.has("First"))) {
-      if (!before.has("Filter") && !own.has("Filter")) {
+      const times = pdfInflations(bytes, at, stream);
+      if (times === 0) {
         // Not packed at all: its objects are there to read.
         pdfNames(bytes, start, stop, names);
       } else {
-        const objects = !before.has("FlateDecode") || unpacked >= PDF_UNPACK_LIMIT
-          ? null
-          : await inflateStream(bytes.subarray(start, stop), PDF_UNPACK_LIMIT - unpacked);
-        if (objects) {
-          unpacked += objects.length;
-          pdfNames(objects, 0, objects.length, names);
-        } else {
-          sealed = true;
+        // Predictors shuffle the bytes again after unpacking, and aren't undone here.
+        let objects: Uint8Array | null = times === null || before.has("Predictor") ? null : bytes.subarray(start, stop);
+        for (let i = 0; objects && i < (times ?? 0); i++) {
+          objects = unpacked >= PDF_UNPACK_LIMIT ? null : await inflateStream(objects, PDF_UNPACK_LIMIT - unpacked);
+          if (objects) unpacked += objects.length;
         }
+        if (objects) pdfNames(objects, 0, objects.length, names);
+        else sealed = true;
       }
     } else if (holdsObjects(bytes, start, stop)) {
       // Objects tucked between a made-up "stream" and "endstream" are still objects to a reader that goes straight to them.
       pdfNames(bytes, start, stop, names);
     }
-    at = stop + END_STREAM.length;
+    at = find(bytes, END_STREAM, stop) + END_STREAM.length;
   }
   const found: Finding[] = [];
   // Packed objects that won't open are how a password-protected PDF looks. In one that isn't, they mean damage.
@@ -851,10 +1098,43 @@ function mailBytes(body: string, encoding: string): Uint8Array | null {
   }
 }
 
-/** An email as text (.eml) or as Outlook keeps it (.msg), checked. `depth` counts the messages it is attached inside. */
-async function inspectMail(bytes: Uint8Array, depth: number): Promise<Finding[]> {
+// A file written into a message's text, as uuencode and yEnc do, which some mail programs still show as an attachment.
+const TEXT_ATTACHMENT = /^(?:begin(?:-base64)? [0-7]{3,4} |=ybegin .*?\bname=)(.*)$/gim;
+
+/** Whether Outlook's winmail.dat carries a program, by an attachment's title or the long name in its properties. */
+function tnefNamesProgram(data: Uint8Array): boolean {
+  if (data.length < 6 || u32(data, 0) !== 0x223e9f78) return false;
+  for (let at = 6; at + 9 <= data.length; at += 11 + u32(data, at + 5)) {
+    const id = u32(data, at + 1);
+    const value = data.subarray(at + 9, at + 9 + u32(data, at + 5));
+    if (id === 0x00018010 && isProgramName(latin1(value).split("\0")[0])) return true;
+    // The properties hold the long name in one-byte or two-byte text, ending in a zero.
+    if (id === 0x00069005 && (namesProgram(value) || PACKED_PROGRAM.test(new TextDecoder("utf-16le").decode(value)))) return true;
+  }
+  return false;
+}
+
+/** What a part carries that no header names: files written into its text, and the ones in Outlook's winmail.dat. */
+function unnamedAttachments(head: string, body: string, encoding: string | undefined): Finding[] {
+  const tnef = /^content-type:\s*application\/(?:vnd\.)?ms-tnef/im.test(head) || emailPartNames(head).some((name) => /^winmail\.dat$/i.test(name.trim()));
+  const text = !/^content-type:/im.test(head) || /^content-type:\s*text\//im.test(head);
+  if (!tnef && !text) return [];
+  const bytes = encoding ? mailBytes(body, encoding) : Uint8Array.from(body, (c) => c.charCodeAt(0));
+  if (!bytes) return ["unreadable"];
+  if (tnef) return tnefNamesProgram(bytes) ? ["program"] : [];
+  const plain = latin1(bytes);
+  // BinHex keeps a file's name inside what it encodes, which isn't undone here.
+  if (/^\(This file must be converted with BinHex/im.test(plain)) return ["unreadable"];
+  return [...plain.matchAll(TEXT_ATTACHMENT)].some((m) => isProgramName(m[1])) ? ["program"] : [];
+}
+
+/**
+ * An email as text (.eml) or as Outlook keeps it (.msg), checked. `depth` counts the messages it is attached inside,
+ * and `budget` is what is left to read of the whole upload.
+ */
+async function inspectMail(bytes: Uint8Array, depth: number, budget = { left: MAX_OBJECTS_READ }): Promise<Finding[]> {
   if (depth > MAX_NESTING) return ["unreadable"];
-  if (matchesAt(bytes, OLE, 0)) return (await inspectOle(bytes, "msg", depth)).filter((f) => f !== "mismatch");
+  if (matchesAt(bytes, OLE, 0)) return (await inspectOle(bytes, "msg", depth, budget)).filter((f) => f !== "mismatch");
   const message = latin1(bytes);
   // An attachment named as a program. A message attached as plain text has its headers in this text too.
   const found: Finding[] = emailPartNames(message).some(isProgramName) ? ["program"] : [];
@@ -866,6 +1146,7 @@ async function inspectMail(bytes: Uint8Array, depth: number): Promise<Finding[]>
     const encoding = /^content-transfer-encoding:\s*(base64|quoted-printable)/im.exec(part.head)?.[1].toLowerCase();
     const isMail = /^content-type:\s*(?:message\/|application\/vnd\.ms-outlook)/im.test(part.head) ||
       emailPartNames(part.head).some((name) => /\.(eml|msg)$/i.test(name.trim()));
+    found.push(...unnamedAttachments(part.head, part.body, encoding));
     if (!encoding || !isMail) continue;
     const inner = part.body.length <= left ? mailBytes(part.body, encoding) : null;
     if (!inner) {
@@ -873,7 +1154,7 @@ async function inspectMail(bytes: Uint8Array, depth: number): Promise<Finding[]>
       continue;
     }
     left -= part.body.length;
-    found.push(...(await inspectMail(inner, depth + 1)));
+    found.push(...(await inspectMail(inner, depth + 1, budget)));
   }
   return found;
 }
@@ -881,34 +1162,113 @@ async function inspectMail(bytes: Uint8Array, depth: number): Promise<Finding[]>
 // Windows drops dots and spaces from the end of a name, so they don't hide what it ends in.
 const isProgramName = (name: string) => PROGRAM.test(name.trim().replace(/[. ]+$/, ""));
 
+const isLetter = (b: number | undefined) => b !== undefined && ((b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a));
+
+/**
+ * The text of the rich text group open at `from`, as Word reads it: control words left out, \\, \{, \},
+ * \'hh and \uN read as the characters they stand for, and the groups inside joined on. Each `word` inside
+ * (another field or template) starts a new piece, after a zero. Also where the group ends, so it is read once.
+ */
+function rtfText(bytes: Uint8Array, from: number, word: string): { text: string; end: number } {
+  let text = "";
+  // How many characters stand in after each \uN, which each group sets for itself.
+  const skips = [1];
+  let skip = 0;
+  const add = (char: string) => {
+    if (skip > 0) skip--;
+    else text += char;
+  };
+  let i = from;
+  for (; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 0x7b) {
+      skips.push(skips[skips.length - 1]);
+    } else if (b === 0x7d) {
+      skips.pop();
+      if (skips.length === 0) break;
+    } else if (b === 10 || b === 13) {
+      // Line breaks in rich text are not part of its text.
+    } else if (b !== 0x5c) {
+      add(String.fromCharCode(b));
+    } else if (bytes[i + 1] === 0x27) {
+      const code = Number.parseInt(String.fromCharCode(bytes[i + 2], bytes[i + 3]), 16);
+      if (!Number.isNaN(code)) add(String.fromCharCode(code));
+      i += 3;
+    } else if (isLetter(bytes[i + 1])) {
+      // A control word: letters, perhaps a number, and a space that only ends it. Read by hand, as a file can be
+      // nothing but these.
+      let j = i + 1;
+      let name = "";
+      while (name.length < 32 && isLetter(bytes[j])) name += String.fromCharCode(bytes[j++]);
+      const digits = bytes[j] === 0x2d ? j + 1 : j;
+      let k = digits;
+      while (k - digits < 10 && bytes[k] >= 0x30 && bytes[k] <= 0x39) k++;
+      const value = k > digits ? Number(latin1(bytes.subarray(j, k))) : undefined;
+      if (k === digits) k = j;
+      i = bytes[k] === 0x20 ? k : k - 1;
+      if (name === "u" && value !== undefined) {
+        text += String.fromCharCode(value & 0xffff);
+        skip = skips[skips.length - 1];
+      } else if (name === "uc" && value !== undefined) {
+        skips[skips.length - 1] = value;
+      } else if (name === "bin" && value !== undefined) {
+        // Raw bytes, which may be braces that don't count.
+        i += Math.max(0, value);
+      } else if (name === word) {
+        text += "\0";
+      }
+    } else {
+      if (bytes[i + 1] === 0x5c || bytes[i + 1] === 0x7b || bytes[i + 1] === 0x7d) add(String.fromCharCode(bytes[i + 1]));
+      i++;
+    }
+  }
+  return { text, end: i };
+}
+
 const RTF_TEMPLATE = ascii("\\template");
 
 /** Whether rich text names a template to fetch from somewhere else as it opens. One on the author's own disk is ordinary. */
 function rtfFetchesTemplate(bytes: Uint8Array): boolean {
+  let end = -1;
   for (let at = find(bytes, RTF_TEMPLATE); at >= 0; at = find(bytes, RTF_TEMPLATE, at + 1)) {
-    const from = at + RTF_TEMPLATE.length;
-    const close = bytes.indexOf(0x7d, from);
-    const written = latin1(bytes.subarray(from, close < 0 ? from + 2048 : Math.min(close, from + 2048)));
-    // Rich text writes a backslash as two, and any character as \'hh.
-    const target = written
-      .replace(/\\'([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
-      .replace(/\\\\/g, "\\");
-    if (isElsewhere(target)) return true;
+    if (at < end) continue;
+    const read = rtfText(bytes, at + RTF_TEMPLATE.length, "template");
+    end = read.end;
+    if (read.text.split("\0").some(isElsewhere)) return true;
   }
   return false;
 }
 
-const RTF_PICTURE = ascii("INCLUDEPICTURE");
+const RTF_FIELD = ascii("\\fldinst");
+// Fields that fetch what they name as the document opens or is updated: a picture (only another computer's hands
+// over the reader's sign-in, as in Office files), another document's text, or a linked object.
+const FETCHING_FIELDS: Record<string, (target: string) => boolean> = {
+  includepicture: isOtherComputer,
+  import: isOtherComputer,
+  includetext: isElsewhere,
+  include: isElsewhere,
+  link: isElsewhere,
+};
 
-/** Whether rich text draws a picture kept on another computer. */
-function rtfLinksPicture(bytes: Uint8Array): boolean {
-  for (let at = find(bytes, RTF_PICTURE); at >= 0; at = find(bytes, RTF_PICTURE, at + 1)) {
-    const from = at + RTF_PICTURE.length;
-    // The address is the first thing in quotes. Backslashes are doubled for rich text and again for the field, so
-    // however many it starts with, one that starts with some is another computer's.
-    const quoted = /"([^"]{1,2000})"/.exec(latin1(bytes.subarray(from, from + 2100)))?.[1] ?? "";
-    const target = quoted.replace(/\\'([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/^\\{2,}/, "\\\\");
-    if (isOtherComputer(target)) return true;
+/**
+ * Whether rich text has a field that fetches from somewhere else, or a DDE one, which starts a program for
+ * its data. A field is read as Word reads it, so escapes, split words and capitals hide nothing.
+ */
+function rtfFieldsFetch(bytes: Uint8Array): boolean {
+  let end = -1;
+  for (let at = find(bytes, RTF_FIELD); at >= 0; at = find(bytes, RTF_FIELD, at + 1)) {
+    // A field inside another was read with it.
+    if (at < end) continue;
+    const read = rtfText(bytes, at + RTF_FIELD.length, "fldinst");
+    end = read.end;
+    for (const instruction of read.text.split("\0")) {
+      const [name = "", ...args] = instruction.replace(/\s+/g, " ").trim().slice(0, 4096).match(/"[^"]*"?|[^\s"]+/g) ?? [];
+      const field = name.toLowerCase();
+      if (field === "dde" || field === "ddeauto") return true;
+      const fetches = FETCHING_FIELDS[field];
+      // Backslashes are doubled again for the field, so however many an address starts with, it is another computer's.
+      if (fetches && args.slice(0, 6).some((arg) => fetches(arg.replace(/^"|"$/g, "").replace(/^\\{2,}/, "\\\\")))) return true;
+    }
   }
   return false;
 }
@@ -969,7 +1329,7 @@ async function findings(bytes: Uint8Array, fileName: string): Promise<Finding[]>
       // Embedded objects are how rich text has carried attacks; ordinary letters and reports have none.
       return [
         ...(find(bytes, ascii("\\objdata")) >= 0 || find(bytes, ascii("\\objemb")) >= 0 ? ["rtfObject" as const] : []),
-        ...(rtfFetchesTemplate(bytes) || rtfLinksPicture(bytes) ? ["template" as const] : []),
+        ...(rtfFetchesTemplate(bytes) || rtfFieldsFetch(bytes) ? ["template" as const] : []),
       ];
     case "drawio":
       return unless(looksLikeText(bytes) && /<mxfile|<mxGraphModel/.test(head(bytes)));
@@ -978,12 +1338,32 @@ async function findings(bytes: Uint8Array, fileName: string): Promise<Finding[]>
       return inspectMail(bytes, 0);
     case "xml":
       if (!looksLikeText(bytes)) return ["mismatch"];
-      // XML that says it is an Office document opens in Word or Excel, and can carry a macro project as any Word file can.
-      return /<\?mso-application\b/i.test(textOf(bytes)) && /vbaProject|vbaData|macrosPresent\s*=\s*["']yes|editdata\.mso/i.test(xmlPlain(textOf(bytes))) ? ["macros"] : [];
+      // XML that says it is an Office document opens in Word or Excel.
+      return inspectOfficeXml(bytes);
     default:
       // Text, CSV, Markdown, JSON and XML: anything, as long as it is text.
       return unless(looksLikeText(bytes));
   }
+}
+
+/**
+ * A file that isn't the kind its name says, checked as the kind it starts like too. Word opens rich text or an
+ * older document under any of its names, so with "contents" switched off the other checks still hold.
+ */
+async function asWhatItIs(bytes: Uint8Array): Promise<Finding[]> {
+  const kinds = [
+    ...(head(bytes, 5).startsWith("{\\rtf") ? ["rtf"] : []),
+    ...(find(bytes, PDF_START, 0, Math.min(bytes.length, 1024)) >= 0 ? ["pdf"] : []),
+    ...(matchesAt(bytes, OLE, 0) ? ["doc"] : []),
+    ...(matchesAt(bytes, PK_FILE, 0) ? ["docx", "xlsx", "pptx", "vsdx", "odt"] : []),
+    ...(/<\?mso-application\b/i.test(textOf(bytes.subarray(0, 4096))) ? ["xml"] : []),
+  ];
+  const found: Finding[] = [];
+  for (const kind of kinds) {
+    const own = await findings(bytes, `file.${kind}`);
+    if (!own.includes("mismatch")) found.push(...own);
+  }
+  return found;
 }
 
 /**
@@ -992,7 +1372,8 @@ async function findings(bytes: Uint8Array, fileName: string): Promise<Finding[]>
  * the checks switched off.
  */
 export async function inspectFile(bytes: Uint8Array, fileName: string, off: readonly string[] = []): Promise<string | null> {
-  const found = await findings(bytes, fileName);
+  const named = await findings(bytes, fileName);
+  const found = named.includes("mismatch") ? [...named, ...(await asWhatItIs(bytes))] : named;
   const first = (Object.keys(REFUSED) as Finding[]).find((finding) => found.includes(finding) && !off.includes(CHECK_OF[finding]));
   return first ? REFUSED[first] : null;
 }

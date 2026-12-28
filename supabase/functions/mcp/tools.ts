@@ -22,7 +22,7 @@ import { uploadKindOf } from "../_shared/upload-rules.ts";
 import { clientDocumentConfig, engagementDocumentConfig, type RecordContext } from "../_shared/record-documents.ts";
 import { endingOf, fileText, type FileText } from "../_shared/file-text.ts";
 import {
-  answersByKey, auditEntry, cardLink, cardsMatching, changesSomething, fileLink, imageType, matchPeople, MAX_IMAGE_BYTES, parseToolArgs, pickAllByName,
+  answersByKey, auditEntry, boardPeopleListed, cardLink, cardsMatching, changesSomething, fileLink, imageType, matchPeople, MAX_IMAGE_BYTES, parseToolArgs, pickAllByName,
   pickByName, requiredAnswersRefusal, requiredFieldsRefusal, stagesAfter, textPart, toBase64, uploadBytes, type AuditLineIn, type Person, type Stage,
   type ToolArgs,
   asContent,
@@ -902,8 +902,18 @@ async function listBoardPeople(ctx: ToolContext, args: ToolArgs): Promise<ToolRe
   // As the app's own list: someone who only reads the board has nobody to name.
   const board = await boardFor(ctx, args.boardId, "comment");
   if (isResult(board)) return board;
-  const people = (await seers(ctx, board)).sort((a, b) => a.name.localeCompare(b.name));
-  return json(people.map((p) => ({ name: p.name, email: p.email })));
+  const people = await seers(ctx, board);
+  const teams = await callerTeams(ctx.serviceClient, ctx.callerId);
+  if (teams.globalAdmin) return json(boardPeopleListed(people, "all"));
+  // Emails only of people who share a team with the caller, as the Users and Teams page shows them.
+  const shared = new Set<string>();
+  if (teams.teamIds.length && people.length) {
+    const { data, error } = await ctx.serviceClient.from("team_members").select("user_id")
+      .in("team_id", teams.teamIds).in("user_id", people.map((p) => p.id));
+    if (error) throw error;
+    for (const m of (data ?? []) as Row[]) shared.add(String(m.user_id));
+  }
+  return json(boardPeopleListed(people, shared));
 }
 
 /** A board's stages and labels in order, by name. */
@@ -1259,6 +1269,9 @@ async function createBoard(ctx: ToolContext, args: ToolArgs): Promise<ToolResult
   // The team is the client's or engagement's when one is given; the handler checks the person sees it.
   let teamId: string | ToolResult | null = args.teamId ? String(args.teamId) : null;
   if (!teamId && (args.engagementId || args.clientId)) {
+    // One the person can't see reads as not there, as the board handler says, never as a team they don't run.
+    const place = await placeFor(ctx.serviceClient, ctx.callerId, args.engagementId ? "engagement" : "client", String(args.engagementId ?? args.clientId));
+    if (!place?.seen) return errorResult(args.engagementId ? "Engagement not found." : "Client not found.");
     const { data, error } = args.engagementId
       ? await ctx.serviceClient.from("engagements").select("team_id").eq("id", String(args.engagementId)).maybeSingle()
       : await ctx.serviceClient.from("clients").select("team_id").eq("id", String(args.clientId)).maybeSingle();

@@ -1,6 +1,6 @@
 import type { ServiceClient } from "./service-client.ts";
 import { MAX_EVENT_DETAIL, type DocumentEvent } from "./document-events.ts";
-import { writeAudit, type AuditEntry } from "./audit.ts";
+import { cutText, writeAudit, type AuditEntry } from "./audit.ts";
 
 /** A file's line for the audit log: a history line, or `viewed`, which only the audit log keeps. */
 export function fileEntry(
@@ -38,7 +38,7 @@ export async function logDocumentEvent(
       file_name: String(file.file_name ?? ""),
       action,
       actor: actorId,
-      detail: detail ? detail.slice(0, MAX_EVENT_DETAIL) : null,
+      detail: detail ? cutText(detail, MAX_EVENT_DETAIL) : null,
     });
     if (error) throw error;
   } catch (error) {

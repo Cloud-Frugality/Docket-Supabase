@@ -15,6 +15,13 @@ export const BIG_DELETE_VERSIONS = 500;
 export const MAX_JOB_BATCH_ITEMS = 5000;
 /** How long one run of the worker works before it leaves the rest to the next minute. */
 export const WORK_BUDGET_MS = 40_000;
+/**
+ * How long one job is worked on before the next waiting job has its turn, so one big job (or many from one
+ * person) can't keep everyone else's waiting. With nothing else waiting, it carries on.
+ */
+export const JOB_SLICE_MS = 10_000;
+/** The background batches one person may have waiting or running at once. */
+export const MAX_WAITING_BATCHES = 3;
 /** A chunk that fails this many times in a row fails its job. */
 export const MAX_ATTEMPTS = 3;
 /** How far back the app's list of jobs goes. */
@@ -71,6 +78,13 @@ export function mayManageJob(createdBy: unknown, callerId: string, globalAdmin: 
  */
 export function cancelRefusal(kind: unknown): string | null {
   return kind === "inspect_uploads" ? "The checks on an upload can't be stopped. Delete the files you don't want instead." : null;
+}
+
+/** Why another background batch can't be queued for someone with `waiting` already queued or running, or null. */
+export function queueRefusal(waiting: number): string | null {
+  return waiting >= MAX_WAITING_BATCHES
+    ? `You already have ${MAX_WAITING_BATCHES} changes to many files running in the background. Wait for one to finish, then try again.`
+    : null;
 }
 
 /** Whether this try at a job is its last: one more failure would fail it. */

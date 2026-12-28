@@ -10,7 +10,7 @@ import {
   ACCESS_SETTINGS_ENTITIES,
 } from "../_shared/vocabularies.ts";
 import { MAX_NAME, isUuid, overMaxLength } from "../_shared/validation.ts";
-import { requirePermission } from "../_shared/permissions.ts";
+import { forgetCallerContexts, requirePermission } from "../_shared/permissions.ts";
 import { loadOrgLocale } from "../_shared/organisation-locale.ts";
 import { adminEntry, changedKeys, logAdminEvent, type AdminEventInput } from "../_shared/admin-events.ts";
 import { audited } from "../_shared/audit-guard.ts";
@@ -123,6 +123,9 @@ async function rolePermissionRows(serviceClient: ServiceClient, roleId: string) 
 
 Deno.serve((request) =>
   withAuthorizedCaller(request, async ({ request, serviceClient, callerId }) => {
+  // A change is checked against the caller's roles as they are now, not as this instance last read them,
+  // so someone just demoted can't use the old rights to give themselves them back.
+  if (request.method !== "GET") forgetCallerContexts();
 
   // The caller's own effective access (max across their enabled roles).
   // Before the manage gate on purpose: everyone may read their own

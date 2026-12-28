@@ -26,6 +26,13 @@ export function effectiveFields(organisation: readonly CategoryField[], team: re
   return [...organisation, ...team.filter((f) => !keys.has(f.key))];
 }
 
+/** The keys of a team's own fields: what effectiveFields keeps of the team's. A unique answer to one of these is
+ *  unique within the team, as no other team's form has that field, whatever key it uses. */
+export function teamOnlyKeys(organisation: readonly CategoryField[], team: readonly CategoryField[]): string[] {
+  const keys = new Set(organisation.map((f) => f.key));
+  return team.filter((f) => !keys.has(f.key)).map((f) => f.key);
+}
+
 /**
  * A team's own fields as sent, or why they can't be saved. They may not reuse an organisation field's key or name.
  * A field may wait on the organisation's, its own or the `kind` of form's own fields that are on it (`layout`,

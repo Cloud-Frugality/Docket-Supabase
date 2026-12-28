@@ -17,7 +17,7 @@ import { ENTITY, folderOwner, isRegister, moverOf, REGISTER_COLUMNS, type Row } 
 import { loadLayout } from "../_shared/form-field-sets.ts";
 import { shownStandard, standardFromRow } from "../_shared/form-fields.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
-import { MAX_PAGE, MAX_OFFSET, BAD_VALUE, type Reader, scopeOf, readerZoneOf, inTeam, NO_FILTERS, namesFor, toDocument } from "./reading.ts";
+import { MAX_PAGE, MAX_OFFSET, BAD_VALUE, type Reader, scopeOf, readerZoneOf, inTeam, NO_FILTERS, namesFor, toDocument, familyReadable } from "./reading.ts";
 
 export async function handleList(reader: Reader, request: Request, params: URLSearchParams, removed = false) {
   const { serviceClient } = reader;
@@ -383,6 +383,12 @@ export async function handleVersions(reader: Reader, request: Request, params: U
     .eq("record", record).eq("family_id", familyId).order("version", { ascending: false });
   if (error) return internalError(request, error, "document versions");
   const rows = (data ?? []) as Row[];
+  // A file removed altogether is the recycle bin's: not there for anyone the bin doesn't show it to.
+  try {
+    if (!(await familyReadable(reader, rows))) return jsonResponse({ versions: [] }, request);
+  } catch (removedError) {
+    return internalError(request, removedError, "read document state");
+  }
   const names = await namesFor(serviceClient, rows);
   return jsonResponse({ versions: rows.map((row) => toDocument(row, names)) }, request);
 }

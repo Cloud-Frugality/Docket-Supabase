@@ -5,7 +5,7 @@ import type { ServiceClient } from "../_shared/service-client.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { appToday } from "../_shared/app-date.ts";
 import { expiryForSave, isEmail, isIsoDateString, isMissingReference, isPersonName, isUuid, likeExact, MAX_NAME, overMaxLength } from "../_shared/validation.ts";
-import { callerLevel, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
+import { callerLevel, forgetCallerContexts, LEVEL_OWN, requirePermission, type AccessAction } from "../_shared/permissions.ts";
 import { selectAllRows, selectForIds } from "../_shared/paging.ts";
 import { accountDetails, changesOthersDelegate, inviteRefusal, normalizePersonDetails, normalizeSigning, touchesSigning } from "../_shared/person-rules.ts";
 import { effectiveCountry, loadOrgLocale } from "../_shared/organisation-locale.ts";
@@ -94,6 +94,9 @@ function expiryFrom(value: unknown): string | null | undefined | false {
 
 Deno.serve((request) =>
   withAuthorizedCaller(request, async ({ request, serviceClient, callerId }) => {
+    // A change is checked against the caller's roles as they are now, not as this instance last read them,
+    // so someone just demoted can't use the old rights to give themselves them back.
+    if (request.method !== "GET") forgetCallerContexts();
     // One rate-limit token per mutating request.
     if (request.method !== "GET") {
       const allowed = await takeRateLimitToken(serviceClient, `people:${callerId}`, 40, 1);

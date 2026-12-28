@@ -64,7 +64,8 @@ Deno.serve((request) =>
   if (!perm.ok) return jsonResponse({ error: perm.error }, request, perm.status);
   ctx.ownOnly = perm.level === LEVEL_OWN;
 
-  const namedEngagement = typeof payload.engagementId === "string" ? payload.engagementId : "";
+  // Trimmed as the handlers trim it, so the Own check looks at the same engagement they change.
+  const namedEngagement = typeof payload.engagementId === "string" ? payload.engagementId.trim() : "";
   if (namedEngagement && isUuid(namedEngagement)) {
     const denied = await denyIfNotOwnEngagement(namedEngagement);
     if (denied) return denied;

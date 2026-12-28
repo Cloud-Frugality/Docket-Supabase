@@ -11,6 +11,7 @@ import {
   engagementArchiveRefusal,
   engagementInputError,
   normalizeEngagementStatus,
+  ownEngagementRefusalOf,
   switchedOffTypeRefusal,
 } from "../_shared/engagement-rules.ts";
 import { engagementsFor, placeFor, placesFor, teamParam } from "../_shared/document-access-load.ts";
@@ -597,8 +598,6 @@ export const MUTATIONS: Record<string, { permission: AccessAction; run: Mutation
 /** 403 unless, at Own, the engagement in hand belongs to a team of the caller's. Null when it isn't there: the handler says so better. */
 export async function ownEngagementRefusal(ctx: RecordContext, request: Request, engagementId: string): Promise<Response | null> {
   if (!ctx.ownOnly) return null;
-  const engagement = await getEngagement(ctx.serviceClient, engagementId);
-  if ("error" in engagement) return null;
-  if (ctx.teams.teamIds.includes(engagement.teamId)) return null;
-  return jsonResponse({ error: "That engagement is not one of your teams'." }, request, 403);
+  const refused = ownEngagementRefusalOf(ctx.teams, await getEngagement(ctx.serviceClient, engagementId));
+  return refused ? jsonResponse({ error: refused.error }, request, refused.status) : null;
 }

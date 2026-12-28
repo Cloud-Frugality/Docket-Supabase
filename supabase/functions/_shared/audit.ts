@@ -71,6 +71,15 @@ export const quietSeconds = (action: string) => (QUIET_ACTIONS.includes(action) 
 export const MAX_AUDIT_NAME = 300;
 export const MAX_AUDIT_DETAIL = 500;
 
+/**
+ * Text cut to at most `max` UTF-16 units without leaving half of a character behind: Postgres refuses a lone
+ * surrogate, and the line would be lost with it. One already alone in the text becomes U+FFFD for the same reason.
+ */
+export function cutText(text: string, max: number): string {
+  const whole = text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+  return whole.length > max ? whole.slice(0, max).replace(/[\uD800-\uDBFF]$/, "") : whole;
+}
+
 export interface AuditEntry<A extends string = AuditOnlyAction> {
   /** Null for the nightly jobs. */
   actor: string | null;
@@ -95,7 +104,7 @@ export function detailText(detail: Record<string, unknown> | null | undefined): 
   const parts = Object.entries(detail)
     .filter(([, value]) => value !== null && value !== undefined && value !== "")
     .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`);
-  return parts.length ? parts.join("; ").slice(0, MAX_AUDIT_DETAIL) : null;
+  return parts.length ? cutText(parts.join("; "), MAX_AUDIT_DETAIL) : null;
 }
 
 /** A list of names for a line's detail: `"a.pdf", "b.docx"`. */
@@ -113,8 +122,8 @@ export async function writeAudit<A extends string = AuditOnlyAction>(serviceClie
       p_action: entry.action,
       p_kind: entry.kind,
       p_target: entry.targetId ?? null,
-      p_name: (entry.targetName ?? "").slice(0, MAX_AUDIT_NAME),
-      p_detail: entry.detail ? entry.detail.slice(0, MAX_AUDIT_DETAIL) : null,
+      p_name: cutText(entry.targetName ?? "", MAX_AUDIT_NAME),
+      p_detail: entry.detail ? cutText(entry.detail, MAX_AUDIT_DETAIL) : null,
       p_team: entry.teamId ?? null,
       p_client: entry.clientId ?? null,
       p_engagement: entry.engagementId ?? null,

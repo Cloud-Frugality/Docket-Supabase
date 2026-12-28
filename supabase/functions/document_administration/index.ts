@@ -1,6 +1,6 @@
 import { withAuthorizedCaller } from "../_shared/serve.ts";
 import { internalError, jsonResponse } from "../_shared/http.ts";
-import { callerLevel, callerTeams, LEVEL_OWN, requirePermission } from "../_shared/permissions.ts";
+import { callerLevel, callerTeams, forgetCallerContexts, LEVEL_OWN, requirePermission } from "../_shared/permissions.ts";
 import { DOWNLOADS_AN_HOUR, RATE_LIMIT_RESPONSE, takeDownloadToken, takeHeavyReadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { downloadCeilingReached } from "../_shared/admin-events.ts";
 import { binScope } from "../_shared/document-rules.ts";
@@ -56,6 +56,8 @@ const MUTATIONS: Record<string, (ctx: MutationContext) => Promise<Response>> = {
 
 Deno.serve((request) =>
   withAuthorizedCaller(request, async ({ request, serviceClient, callerId }) => {
+    // A change is checked against the roles as they are now, not as kept for the last 30 seconds.
+    if (request.method !== "GET") forgetCallerContexts();
     // Reading is the floor for everything here, a decision included.
     const perm = await requirePermission(serviceClient, callerId, ENTITY, "read");
     if (!perm.ok) return jsonResponse({ error: perm.error }, request, perm.status);
@@ -118,7 +120,7 @@ Deno.serve((request) =>
       if (action === "access") return handleAccess(reader, request, params, caller);
       if (action === "alerts") return handleAlerts(serviceClient, callerId, caller, request, params);
       if (action === "my_alerts") return handleMyAlerts(serviceClient, callerId, caller, request);
-      if (action === "disposals") return handleDisposals(serviceClient, request, params, callerId, caller);
+      if (action === "disposals") return handleDisposals(serviceClient, request, params, callerId, caller, perm.level);
       if (action === "jobs" || action === "job") return handleJobs(reader, request, params, caller, action === "job");
       return jsonResponse({ error: `Unknown action: ${action}` }, request, 400);
     }

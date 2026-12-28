@@ -6,7 +6,7 @@ import type { ServiceClient } from "./service-client.ts";
 import { callerTeams, requirePermission } from "./permissions.ts";
 import { parseBatch } from "./document-list.ts";
 import { ENTITY, runBatchItem, type BatchResult, type MutationContext } from "./document-actions.ts";
-import { addBatchResults, afterFailure, lastAttempt, MAX_JOB_BATCH_ITEMS } from "./jobs.ts";
+import { addBatchResults, afterFailure, JOB_SLICE_MS, lastAttempt, MAX_JOB_BATCH_ITEMS } from "./jobs.ts";
 import { clientToDelete, deleteSomeClientFiles, logClientDeleted } from "./client-delete.ts";
 import { inspectFile, parseChecksOff } from "./file-inspection.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
@@ -207,10 +207,12 @@ const CHUNKS: Record<string, (serviceClient: ServiceClient, job: Job) => Promise
  * Works on one claimed job until it finishes, fails, is cancelled or the time
  * runs out (`deadline`, as Date.now() counts). Progress is saved after every
  * chunk, and only while the job is still running, so a job cancelled meanwhile
- * stays cancelled and stops there. Out of time, it goes back in the queue for
- * the next run.
+ * stays cancelled and stops there. Out of time, it goes back in the queue.
+ * True when that is all that stopped it, so this run may take it up again;
+ * false when it ended, or its turn is over until the next run (a chunk failed,
+ * or an upload's checks have done their few chunks).
  */
-export async function workJob(serviceClient: ServiceClient, claimed: Job, deadline: number): Promise<void> {
+export async function workJob(serviceClient: ServiceClient, claimed: Job, deadline: number): Promise<boolean> {
   let job = claimed;
   const save = async (change: Row): Promise<boolean> => {
     const { data, error } = await serviceClient
@@ -222,7 +224,7 @@ export async function workJob(serviceClient: ServiceClient, claimed: Job, deadli
   const run = CHUNKS[job.kind];
   if (!run) {
     await save({ state: "failed", error: `Unknown kind of job: ${job.kind}`, ...ended() });
-    return;
+    return false;
   }
   let chunks = 0;
   while (Date.now() < deadline && !(job.kind === "inspect_uploads" && chunks >= INSPECT_CHUNKS_A_RUN)) {
@@ -234,11 +236,11 @@ export async function workJob(serviceClient: ServiceClient, claimed: Job, deadli
       const failure = afterFailure(job.attempts, error);
       await save({ ...failure, ...(failure.state === "failed" ? ended() : {}) });
       if (failure.state === "failed") await settleGivenUp(serviceClient, job);
-      return;
+      return false;
     }
     if (chunk.refused) {
       await save({ state: "failed", error: chunk.refused, progress_done: chunk.done, result: chunk.result, ...ended() });
-      return;
+      return false;
     }
     const saved = await save({
       progress_done: chunk.done,
@@ -247,9 +249,39 @@ export async function workJob(serviceClient: ServiceClient, claimed: Job, deadli
       error: null,
       ...(chunk.finished ? { state: "done", ...ended() } : {}),
     });
-    if (!saved || chunk.finished) return;
+    if (!saved || chunk.finished) return false;
     job = { ...job, progress_done: chunk.done, result: chunk.result, attempts: 0 };
     chunks++;
   }
-  await save({ state: "queued" });
+  return (await save({ state: "queued" })) && job.kind !== "inspect_uploads";
+}
+
+/**
+ * One run of the worker, until `deadline`: each waiting job in turn, the one
+ * worked on longest ago first (claim_job), for `slice` milliseconds at most, so
+ * one big job, or many from one person, never keeps the rest waiting. A job
+ * with nothing else waiting carries on. Returns how many jobs it worked on.
+ */
+export async function workQueue(serviceClient: ServiceClient, deadline: number, slice = JOB_SLICE_MS): Promise<number> {
+  const worked = new Set<string>();
+  // Jobs whose turn is over until the next run.
+  const resting = new Set<string>();
+  while (Date.now() < deadline) {
+    // Claimed in the database, so two runs at once never work the same job.
+    const { data, error } = await serviceClient.rpc("claim_job");
+    if (error) {
+      console.error("claim job", error.message);
+      break;
+    }
+    const job = ((data ?? []) as Job[])[0];
+    if (!job) break;
+    // Back to one that is resting: every other job waiting has had its turn, so put it back and stop.
+    if (resting.has(job.id)) {
+      await serviceClient.from("jobs").update({ state: "queued" }).eq("id", job.id).eq("state", "running");
+      break;
+    }
+    worked.add(job.id);
+    if (!(await workJob(serviceClient, job, Math.min(deadline, Date.now() + slice)))) resting.add(job.id);
+  }
+  return worked.size;
 }

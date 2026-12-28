@@ -8,8 +8,8 @@ import { loadOrgLocale } from "../_shared/organisation-locale.ts";
 import { readCheckout, updateDocumentMetadata } from "../_shared/document-handlers.ts";
 import { checkInRefusal, checkoutCutoff, checkOutRefusal, checkOutRightRefusal, liveCheckout, parseCheckoutNote } from "../_shared/document-checkout.ts";
 import { batchSummary, MAX_BATCH_ITEMS, parseBatch } from "../_shared/document-list.ts";
-import { cancelRefusal, MAX_JOB_BATCH_ITEMS, mayManageJob } from "../_shared/jobs.ts";
-import { cancelJob, queueJob } from "../_shared/job-store.ts";
+import { cancelRefusal, MAX_JOB_BATCH_ITEMS, mayManageJob, queueRefusal } from "../_shared/jobs.ts";
+import { cancelJob, queueJob, waitingJobs } from "../_shared/job-store.ts";
 import { logDocumentEvent } from "../_shared/document-events-log.ts";
 import { logAdminEvent } from "../_shared/admin-events.ts";
 import { ENTITY, namedFile, namedPlace, REGISTER, retentionReviewerRefusal, runBatchItem, viewOnlyRefusal, type BatchResult, type MutationContext } from "../_shared/document-actions.ts";
@@ -158,7 +158,8 @@ export async function handleSetPlaceHold(ctx: MutationContext): Promise<Response
   if ((await callerLevel(serviceClient, callerId, ENTITY, "delete")) < LEVEL_ALL) {
     return jsonResponse({ error: "Only someone who can manage documents can put a client or an engagement on hold or lift it." }, request, 403);
   }
-  const place = await namedPlace(ctx, kind, payload.id, "read");
+  // Holding or lifting changes the place, so it needs Can edit there, as a file's hold does: Can view is view only.
+  const place = await namedPlace(ctx, kind, payload.id, "write");
   if (place instanceof Response) return place;
   const { data, error } = await serviceClient
     .from(ITEM_TABLE[kind])
@@ -199,6 +200,9 @@ export async function handleBatch(ctx: MutationContext): Promise<Response> {
       if (!perm.ok) return jsonResponse({ error: perm.error }, ctx.request, perm.status);
     }
     try {
+      // A few at a time a person, so nobody can fill the queue everyone's background work waits in.
+      const busy = queueRefusal(await waitingJobs(ctx.serviceClient, ctx.callerId, "batch"));
+      if (busy) return jsonResponse({ error: busy }, ctx.request, 429);
       const jobId = await queueJob(ctx.serviceClient, {
         kind: "batch",
         teamId: null,

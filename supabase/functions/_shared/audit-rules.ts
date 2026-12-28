@@ -231,17 +231,41 @@ export interface AuditCursor {
   id: number;
 }
 
-/** A page's last line as the cursor the app sends back for the next. */
+/** A page's last line as the cursor the app sends back for the next, before it is signed. */
 export function cursorOf(line: Raw): string {
   // Z, not +00:00: a plus in a query string is too easily read as a space.
   return `${String(line.at).replace("+00:00", "Z")}~${line.id}`;
 }
 
-/** The cursor as sent: null when there is none, false when it is not one of ours. */
-export function parseCursor(raw: unknown): AuditCursor | null | false {
+/** The cursor as sent: null when there is none, false when it is not one of ours. `signature` is null when unsigned. */
+export function parseCursor(raw: unknown): (AuditCursor & { signature: string | null }) | null | false {
   if (raw === undefined || raw === null || raw === "") return null;
-  const match = typeof raw === "string" ? /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))~(\d{1,18})$/.exec(raw.trim()) : null;
-  return match ? { at: match[1], id: Number(match[2]) } : false;
+  const match = typeof raw === "string"
+    ? /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))~(\d{1,18})(?:~([0-9a-f]{64}))?$/.exec(raw.trim())
+    : null;
+  return match ? { at: match[1], id: Number(match[2]), signature: match[3] ?? null } : false;
+}
+
+// A cursor is signed for the search it pages through, so only the first page of a search goes without one, and
+// that page is the one written to the log. A made-up cursor would otherwise read the newest lines unrecorded.
+const hmacKey = (secret: string, use: KeyUsage) =>
+  crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [use]);
+const signed = (search: string, at: string, id: number) => new TextEncoder().encode(`${search}\n${at}~${id}`);
+
+/** The next page's cursor, signed for this search. Unsigned without a secret, so every page is then logged. */
+export async function signedCursor(secret: string, search: string, line: Raw): Promise<string> {
+  const plain = cursorOf(line);
+  if (!secret) return plain;
+  const [at, id] = plain.split("~");
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret, "sign"), signed(search, at, Number(id))));
+  return `${plain}~${[...mac].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** Whether a cursor was given out by this server for this search; a page from any other is a first page. */
+export async function cursorIsOurs(secret: string, search: string, cursor: AuditCursor & { signature: string | null }): Promise<boolean> {
+  if (!secret || !cursor.signature) return false;
+  const mac = Uint8Array.from(cursor.signature.match(/../g) ?? [], (h) => parseInt(h, 16));
+  return await crypto.subtle.verify("HMAC", await hmacKey(secret, "verify"), mac, signed(search, cursor.at, cursor.id));
 }
 
 /** What was searched for, for the line that says the log was read or exported. */

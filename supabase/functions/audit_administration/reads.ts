@@ -5,8 +5,9 @@ import { callerLevel, LEVEL_OWN } from "../_shared/permissions.ts";
 import { clientsFor, engagementsFor, registerFor } from "../_shared/document-access-load.ts";
 import { boardLevel, BOARDS_OFF, homeSeen, type AccessEntry, type AccessKind } from "../_shared/boards.ts";
 import { writeAudit } from "../_shared/audit.ts";
+import { getEnvVars } from "../_shared/env.ts";
 import {
-  cursorOf, dashboardFilterText, DASHBOARD_SCOPE, HISTORY_KINDS, MAX_AUDIT_PEOPLE, MAX_ITEM_ENTRIES, parseCursor, parseDashboardFilter, parseLimit, recordHistoryRefusal, searchText,
+  cursorIsOurs, dashboardFilterText, DASHBOARD_SCOPE, HISTORY_KINDS, MAX_AUDIT_PEOPLE, MAX_ITEM_ENTRIES, parseCursor, parseDashboardFilter, parseLimit, recordHistoryRefusal, searchText, signedCursor,
 } from "../_shared/audit-rules.ts";
 import { MAX_CARD_LIST, parseCardList, parseDashboardSpan, spanText, type DashboardSpan } from "../_shared/dashboard-rules.ts";
 import { checkedSearch, readRows, toLines, withItems, type AuditContext, type Row } from "./context.ts";
@@ -49,7 +50,8 @@ export async function readScopes(ctx: AuditContext): Promise<Response> {
 /**
  * GET ?action=log&scope=all|team|project&id=&from=&to=&zone=&actorIds=&actions=&kinds=&search=&cursor=&limit=:
  * a page of the log, newest first, with `nextCursor` while more follow. The first page of a search is itself
- * written to the log (`audit_viewed`); the pages after it are not.
+ * written to the log (`audit_viewed`); the pages after it are not, but only a cursor this gave out for the same
+ * search makes a later page.
  */
 export async function readLog(ctx: AuditContext, params: URLSearchParams): Promise<Response> {
   const { request, serviceClient, callerId } = ctx;
@@ -58,13 +60,17 @@ export async function readLog(ctx: AuditContext, params: URLSearchParams): Promi
   const cursor = parseCursor(params.get("cursor"));
   if (cursor === false) return jsonResponse({ error: "Invalid cursor." }, request, 400);
   const limit = parseLimit(params.get("limit"));
+  const env = getEnvVars();
+  const secret = "error" in env ? "" : env.secretKey;
+  const searched = JSON.stringify([callerId, search.scope.scope, search.filters, search.zone]);
   try {
+    const firstPage = !cursor || !(await cursorIsOurs(secret, searched, cursor));
     // One more than the page, to know whether another follows.
     const rows = await readRows(serviceClient, search, cursor, limit + 1);
     const page = rows.slice(0, limit);
     // Each with where its item is now, so an opened line can go to it.
     const entries = await withItems(serviceClient, await toLines(serviceClient, page));
-    if (!cursor) {
+    if (firstPage) {
       await writeAudit(serviceClient, {
         actor: callerId,
         action: "audit_viewed",
@@ -76,7 +82,7 @@ export async function readLog(ctx: AuditContext, params: URLSearchParams): Promi
         detail: searchText(search.scope.label, search.filters) + (ctx.via ? `. By the assistant "${ctx.via}"` : ""),
       });
     }
-    return jsonResponse({ entries, nextCursor: rows.length > limit ? cursorOf(page[page.length - 1]) : null }, request);
+    return jsonResponse({ entries, nextCursor: rows.length > limit ? await signedCursor(secret, searched, page[page.length - 1]) : null }, request);
   } catch (error) {
     return internalError(request, error, "audit log");
   }

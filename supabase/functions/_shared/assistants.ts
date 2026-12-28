@@ -66,7 +66,8 @@ export const CONNECTION_DAYS = 14;
 
 /**
  * Whether a session could have come from an approval: made no earlier than the approval and no more than
- * 15 minutes after it. The database binds by the same window; this checks what it bound.
+ * 15 minutes after it. The database binds a session only to the approval of the request it came from; this
+ * checks it was a fresh one too.
  */
 export function withinApprovalWindow(approvedAt: string, sessionCreatedAt: string): boolean {
   const approved = Date.parse(approvedAt);

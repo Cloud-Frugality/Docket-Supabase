@@ -88,8 +88,11 @@ async function accessItem(
   }
 }
 
-/** Whether the caller manages an item's access (its restriction and the whole list), and whether they may at least give Can view. */
-function standing(item: AccessItem, caller: CallerTeams, kind: AccessTarget["kind"], writeLevel: number): { manager: boolean; mayAdd: boolean } {
+/**
+ * Whether the caller manages an item's access (its restriction and the whole list), whether they may at least give
+ * Can view, and whether they may change the item at all, as their access role caps Can edit.
+ */
+function standing(item: AccessItem, caller: CallerTeams, kind: AccessTarget["kind"], writeLevel: number): { manager: boolean; mayAdd: boolean; mayChange: boolean } {
   const admin = caller.globalAdmin || caller.adminTeamIds.includes(item.teamId);
   // At Documents write Own, only for a file the caller uploaded.
   const ownOnly = ownWriteRefusal(writeLevel, kind, item.uploadedByCaller, admin) !== null;
@@ -99,7 +102,8 @@ function standing(item: AccessItem, caller: CallerTeams, kind: AccessTarget["kin
     teamId: item.teamId,
     uploadedByCaller: item.uploadedByCaller && writeLevel > 0,
   });
-  return { manager, mayAdd: writeLevel > 0 && !ownOnly && !item.locked && item.canEdit };
+  const mayChange = writeLevel > 0 && !ownOnly && item.canEdit;
+  return { manager, mayAdd: mayChange && !item.locked, mayChange };
 }
 
 /** The list as stored, in the shape the rules read. */
@@ -157,7 +161,7 @@ export async function handleAccess(reader: Reader, request: Request, params: URL
   const teamNames = new Map(((teams.data ?? []) as Row[]).map((t) => [String(t.id), String(t.name)]));
   const nameOf = (row: Row) => (typeof row.team_id === "string" ? (teamNames.get(row.team_id) ?? "Unknown") : (names.get(String(row.profile_id)) ?? "Unknown"));
   const now = Date.now();
-  const { manager, mayAdd } = standing(item, caller, target.kind, writeLevel);
+  const { manager, mayAdd, mayChange } = standing(item, caller, target.kind, writeLevel);
   // Who gets in without being listed, so the app doesn't offer them: the team's admins and the global admins
   // always (admins), and the rest of the team while nothing restricts it (members). Only for someone who can
   // add people.
@@ -174,8 +178,9 @@ export async function handleAccess(reader: Reader, request: Request, params: URL
     admins = [...new Set([...team.filter((m) => m.role === "team_admin").map((m) => String(m.user_id)), ...globalIds])];
     members = team.map((m) => String(m.user_id));
   }
-  // The whole list is for those who may change the item; everyone else sees only their own way in.
-  const seesAll = manager || item.canEdit;
+  // The whole list is for those who may change the item, as their access role allows; everyone else sees only
+  // their own way in.
+  const seesAll = manager || mayChange;
   const mine = (row: Row) => row.profile_id === callerId || (typeof row.team_id === "string" && caller.teamIds.includes(row.team_id));
   return jsonResponse({
     access: {

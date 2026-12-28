@@ -5,6 +5,8 @@ import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { appToday, isTimeZone } from "../_shared/app-date.ts";
 import { parseListFilters, type ListScope } from "../_shared/document-list.ts";
 import { type Row } from "../_shared/document-actions.ts";
+import { LEVEL_ALL, LEVEL_OWN } from "../_shared/permissions.ts";
+import { removedFileReadable } from "../_shared/document-handlers.ts";
 
 export const MAX_PAGE = 200;
 
@@ -40,6 +42,17 @@ export function scopeOf(reader: Reader, removed: boolean, timeZone: string, read
 export function readerZoneOf(params: URLSearchParams, timeZone: string): string {
   const sent = (params.get("timeZone") ?? "").trim();
   return isTimeZone(sent) ? sent : timeZone;
+}
+
+/**
+ * Whether the reader may read a file's family (its versions, history, facts) by its removed state: one removed
+ * altogether only by whoever may see it in the recycle bin, as its download link asks. `rows` are its versions as
+ * register_for gave them, with `family_id`, `archived_at`, `uploaded_by` and `file_uploaded_by`. Throws on a read error.
+ */
+export async function familyReadable(reader: Reader, rows: readonly Row[]): Promise<boolean> {
+  if (!rows.some((r) => r.archived_at)) return true;
+  const readLevel = reader.own ? LEVEL_OWN : LEVEL_ALL;
+  return removedFileReadable(reader.serviceClient, reader.callerId, readLevel, rows[0].family_id, rows.flatMap((r) => [r.uploaded_by, r.file_uploaded_by]));
 }
 
 // deno-lint-ignore no-explicit-any

@@ -7,14 +7,14 @@
 // checks here are for friendly messages. Remove archives; rules live in
 // document-rules.ts. A held or retained file is neither removed nor erased
 // (file-approval.ts), and the database refuses the delete as well.
-import { takenAnswer } from "./form-field-sets.ts";
+import { fileAnswerScope, takenAnswer } from "./form-field-sets.ts";
 import { internalError, jsonResponse } from "./http.ts";
 import { isUuid } from "./validation.ts";
 import { documentStoragePath, validateDocument } from "./documents.ts";
 import { storedUploadRules, type UploadRules } from "./upload-rules.ts";
 import { inspectFile, parseChecksOff } from "./file-inspection.ts";
 import { buildDisplayNameMap } from "./display-names.ts";
-import { callerLevel, LEVEL_ALL, LEVEL_OWN, requirePermission } from "./permissions.ts";
+import { callerLevel, callerTeams, LEVEL_ALL, LEVEL_OWN, requirePermission } from "./permissions.ts";
 import {
   fileNameClash,
   inspectionRefusal,
@@ -657,7 +657,8 @@ export async function handleRegisterDocument(
   // An answer to a unique field that another file already has is refused; a new version may keep its file's own.
   if (cfg.record !== "feature_request") {
     try {
-      const taken = await takenAnswer(serviceClient, "file", allowed.fields?.[metadata.value.documentType] ?? [], metadata.value.custom, family?.familyId ?? null);
+      const scope = await fileAnswerScope(serviceClient, await recordTeamId(serviceClient, cfg.record, entityId), allowed.ids?.[metadata.value.documentType] ?? null);
+      const taken = await takenAnswer(serviceClient, "file", allowed.fields?.[metadata.value.documentType] ?? [], metadata.value.custom, family?.familyId ?? null, scope);
       if (taken) return jsonResponse({ error: taken }, request, 400);
     } catch (uniqueError) {
       return internalError(request, uniqueError, "check unique answers");
@@ -905,6 +906,15 @@ export async function handleRegisterDocuments(
   return jsonResponse({ results, done: filed.length, failed: results.length - filed.length, jobId }, request);
 }
 
+/** The team of the client or engagement a file is on, for the scope of its unique answers. Throws on a database error. */
+async function recordTeamId(serviceClient: ServiceClient, record: string, entityId: string): Promise<string | null> {
+  if (record !== "client" && record !== "engagement") return null;
+  const { data, error } = await serviceClient
+    .from(record === "client" ? "clients" : "engagements").select("team_id").eq("id", entityId).maybeSingle();
+  if (error) throw error;
+  return typeof data?.team_id === "string" ? data.team_id : null;
+}
+
 /**
  * Who may change a file's details: anyone with write on its record, or the
  * Documents write grant (All, or Own on their own upload). Taking a file out
@@ -944,14 +954,6 @@ export async function updateDocumentMetadata(
   const allowed = await allowedDocumentTypes(ctx.serviceClient, cfg.record, entityId, String(doc.document_type ?? ""));
   const parsed = parseDocumentMetadata(allowed, rawMetadata && typeof rawMetadata === "object" ? rawMetadata as Record<string, unknown> : {});
   if (!parsed.ok) return jsonResponse({ error: parsed.error }, request, 400);
-  if (cfg.record !== "feature_request") {
-    try {
-      const taken = await takenAnswer(ctx.serviceClient, "file", allowed.fields?.[parsed.value.documentType] ?? [], parsed.value.custom, doc.family_id);
-      if (taken) return jsonResponse({ error: taken }, request, 400);
-    } catch (uniqueError) {
-      return internalError(request, uniqueError, "check unique answers");
-    }
-  }
   if (doc.archived_at) return jsonResponse({ error: "Restore this document before changing it." }, request, 400);
   if (doc.approval_state === "pending") {
     return jsonResponse({ error: "This document is waiting for approval and can't change until it's decided." }, request, 400);
@@ -963,6 +965,16 @@ export async function updateDocumentMetadata(
 
   const refusal = await documentEditRefusal(ctx, doc, parsed.value.status, recordWriteAllowed);
   if (refusal) return jsonResponse({ error: refusal }, request, 403);
+  // Asked only of someone who may save, so a refusal tells nobody else about other files' answers.
+  if (cfg.record !== "feature_request") {
+    try {
+      const scope = await fileAnswerScope(ctx.serviceClient, await recordTeamId(ctx.serviceClient, cfg.record, entityId), allowed.ids?.[parsed.value.documentType] ?? null);
+      const taken = await takenAnswer(ctx.serviceClient, "file", allowed.fields?.[parsed.value.documentType] ?? [], parsed.value.custom, doc.family_id, scope);
+      if (taken) return jsonResponse({ error: taken }, request, 400);
+    } catch (uniqueError) {
+      return internalError(request, uniqueError, "check unique answers");
+    }
+  }
 
   const m = parsed.value;
   let save = ctx.serviceClient
@@ -1069,6 +1081,30 @@ export async function handleRemovalCheck(
   return found instanceof Response ? found : jsonResponse({ message: "It can be removed." }, request);
 }
 
+/**
+ * Why the caller's access role doesn't let them change this client or engagement, as uploading to it asks:
+ * its write role, and at Own a client they created or an engagement of a team of theirs. Null to proceed.
+ * A record function's context comes from its read role when the action only needs read, so this is asked
+ * here. Throws on a read error.
+ */
+async function recordWriteRefusal(ctx: DocumentHandlerContext, cfg: DocumentEntityConfig, entityId: string): Promise<DocumentAccessDenial | null> {
+  if (cfg.record === "feature_request") return null;
+  const perm = await requirePermission(ctx.serviceClient, ctx.callerId, cfg.record === "client" ? "Clients" : "Engagements", "write");
+  if (!perm.ok) return { error: perm.error, status: perm.status };
+  if (perm.level !== LEVEL_OWN) return null;
+  if (cfg.record === "client") {
+    const { data, error } = await ctx.serviceClient.from("clients").select("created_by").eq("id", entityId).maybeSingle();
+    if (error) throw error;
+    return data?.created_by === ctx.callerId ? null : { status: 403, error: "That client is not yours." };
+  }
+  const [{ data, error }, teams] = await Promise.all([
+    ctx.serviceClient.from("engagements").select("team_id").eq("id", entityId).maybeSingle(),
+    callerTeams(ctx.serviceClient, ctx.callerId),
+  ]);
+  if (error) throw error;
+  return data && teams.teamIds.includes(String(data.team_id)) ? null : { status: 403, error: "That engagement is not one of your teams'." };
+}
+
 /** The version named, when the caller may remove it (or it is already removed), or the response that refuses it. */
 async function removable(
   ctx: DocumentHandlerContext,
@@ -1089,10 +1125,17 @@ async function removable(
   if (doc.archived_at) return { doc };
 
   const deleteLevel = await documentsDeleteLevel(ctx);
-  // The uploader's route needs write on the record, as uploading did; the
+  // The uploader's route needs write on the record, as uploading did: the
+  // record's write role with its Own scope, and Can edit where it is; the
   // Documents grant only needs read (checkAccess still applies the record's Own
   // scope and archived guard).
-  const denied = await cfg.checkAccess(String(doc[cfg.idColumn]), deleteLevel > 0 ? "read" : "write");
+  let denied: DocumentAccessDenial | null;
+  try {
+    denied = deleteLevel > 0 ? null : await recordWriteRefusal(ctx, cfg, String(doc[cfg.idColumn]));
+  } catch (writeError) {
+    return internalError(request, writeError, `read ${cfg.entityLabel}`);
+  }
+  denied ??= await cfg.checkAccess(String(doc[cfg.idColumn]), deleteLevel > 0 ? "read" : "write");
   if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
   const viewOnly = await fileEditRefusal(ctx, cfg, doc);
   if (viewOnly) return jsonResponse({ error: viewOnly.error }, request, viewOnly.status);

@@ -10,6 +10,8 @@ export const MAX_PEOPLE = 200;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isId = (value: unknown): value is string => typeof value === "string" && UUID_RE.test(value);
+// Ids are compared as text ("is this the caller?"), so each is kept as the database writes it: lower case.
+const idOrNull = (value: unknown): string | null => (isId(value) ? value.toLowerCase() : null);
 
 /** An item as a request names it: for a file, its family and which table it is in. */
 export interface AccessTarget {
@@ -21,9 +23,10 @@ export interface AccessTarget {
 export function parseAccessTarget(raw: { kind?: unknown; id?: unknown; record?: unknown }): AccessTarget | { error: string } {
   if (!(ACCESS_KINDS as readonly unknown[]).includes(raw.kind) || !isId(raw.id)) return { error: "Invalid item." };
   const kind = raw.kind as AccessKind;
-  if (kind !== "file") return { kind, id: raw.id, record: null };
+  const id = raw.id.toLowerCase();
+  if (kind !== "file") return { kind, id, record: null };
   if (raw.record !== "client" && raw.record !== "engagement") return { error: "Invalid item." };
-  return { kind, id: raw.id, record: raw.record };
+  return { kind, id, record: raw.record };
 }
 
 /** A row of an item's access list: a person or a team, Can edit or not, and until when (null for good). */
@@ -49,8 +52,8 @@ export function parseAccessPeople(raw: unknown): AccessPerson[] | { error: strin
   const byKey = new Map<string, AccessPerson>();
   for (const entry of raw) {
     const row = entry && typeof entry === "object" ? entry as Record<string, unknown> : {};
-    const personId = isId(row.personId) ? row.personId : null;
-    const teamId = isId(row.teamId) ? row.teamId : null;
+    const personId = idOrNull(row.personId);
+    const teamId = idOrNull(row.teamId);
     if ((personId === null) === (teamId === null)) return { error: "Each row needs one valid personId or teamId." };
     let expiresAt: string | null = null;
     if (row.expiresAt !== undefined && row.expiresAt !== null && row.expiresAt !== "") {
