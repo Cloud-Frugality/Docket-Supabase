@@ -36,7 +36,7 @@ export function folderDeleteRefusal(contents: { folders: number; files: number; 
  * must be able to see and change each, as deleting it alone would ask. One restricted against them is not named.
  */
 export function folderTreeRefusal(inside: readonly { seen: boolean; canEdit: boolean }[]): string | null {
-  if (inside.some((f) => !f.seen)) return "Some of the folders in this folder are hidden from you, so it can't be deleted.";
+  if (inside.some((f) => !f.seen)) return "Some of the folders in this folder are restricted, so you can't delete it.";
   if (inside.some((f) => !f.canEdit)) return "You can't make changes to some of the folders in this folder, so it can't be deleted.";
   return null;
 }

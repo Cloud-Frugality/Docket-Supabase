@@ -233,7 +233,7 @@ async function moveFolderToRecord(ctx: MutationContext, folder: Row, from: { rec
       if (response.status >= 500) return { failed: true, reason: "" };
       const body = await response.json().catch(() => null);
       // A file the caller can't see reads as not there; that is said plainly, without naming it.
-      const reason = response.status === 404 ? "Some of its files are hidden from you." : typeof body?.error === "string" ? body.error : "One of its files can't be moved.";
+      const reason = response.status === 404 ? "Some of its files are restricted, so you can't see them." : typeof body?.error === "string" ? body.error : "One of its files can't be moved.";
       return { failed: false, reason };
     }));
     for (const answer of answers) {
@@ -379,7 +379,7 @@ export async function handleDeleteFolder(ctx: MutationContext): Promise<Response
         if (response.status >= 500) return { fileId: String(v.file_id), failed: true, reason: "" };
         const body = await response.json().catch(() => null);
         // A file the caller can't see reads as not there; that is said plainly, without naming it.
-        const reason = response.status === 404 ? "Some of its files are hidden from you." : typeof body?.error === "string" ? body.error : "One of its files can't be deleted.";
+        const reason = response.status === 404 ? "Some of its files are restricted, so you can't see them." : typeof body?.error === "string" ? body.error : "One of its files can't be deleted.";
         return { fileId: String(v.file_id), failed: false, reason };
       }));
       for (const answer of answers) {
