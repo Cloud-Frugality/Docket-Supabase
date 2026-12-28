@@ -6,7 +6,7 @@ import { isUuid } from "../_shared/validation.ts";
 import { audited } from "../_shared/audit-guard.ts";
 import { assistantSettings, myAssistants } from "../_shared/assistant-store.ts";
 import {
-  firstRedirectUri, isAuthorizationId, isWebAddress, mcpAddresses, NOT_A_WEB_PAGE, parseAbilities, redirectHost, REQUEST_GONE,
+  appName, firstRedirectUri, isAuthorizationId, isWebAddress, mcpAddresses, NOT_A_WEB_PAGE, parseAbilities, redirectHost, REQUEST_GONE,
   type AssistantSetting,
 } from "../_shared/assistants.ts";
 import {
@@ -86,7 +86,7 @@ async function signInRequest(ctx: Ctx, authorizationId: unknown): Promise<SignIn
   const found: SignInRequest = {
     authorizationId,
     clientId: String(client.id ?? kept.clientId ?? ""),
-    name: String(client.name ?? kept.clientName ?? ""),
+    name: appName(client.name ?? kept.clientName),
     redirectUri: String(given.body.redirect_uri ?? kept.redirectUri ?? ""),
     service: serviceOf(kept.clientRedirectUris ?? kept.redirectUri),
     alreadyConnected,
@@ -107,7 +107,7 @@ async function readList(ctx: Ctx): Promise<Response> {
   if (error) return internalError(request, error, "connections");
   const apps = ((data ?? []) as Row[]).map((app) => ({
     clientId: String(app.clientId),
-    name: String(app.name ?? ""),
+    name: appName(app.name),
     redirectHost: redirectHost(firstRedirectUri(app.redirectUris)),
     connectedAt: app.connectedAt ?? null,
     // When the app last fetched a fresh token or first signed in, whichever is later.
@@ -211,7 +211,7 @@ async function disconnect(ctx: Ctx): Promise<Response> {
     action: "assistant_disconnected",
     kind: "assistant",
     targetId: clientId,
-    targetName: String(app.name ?? ""),
+    targetName: appName(app.name),
   }, async () => {
     const given = await auth(ctx, "DELETE", `/user/oauth/grants?client_id=${encodeURIComponent(clientId)}`);
     if (!given.ok) return jsonResponse({ error: "The app could not be disconnected. Try again." }, request, 502);

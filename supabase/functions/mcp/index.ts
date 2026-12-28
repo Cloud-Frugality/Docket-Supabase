@@ -5,7 +5,7 @@ import { isActiveStatus, SUSPENDED } from "../_shared/aal.ts";
 import { writeAudit } from "../_shared/audit.ts";
 import { assistantSettings, myAssistants } from "../_shared/assistant-store.ts";
 import { allowedFor, offMessage, serviceOf, type AssistantService } from "../_shared/assistant-services.ts";
-import { connectionExpired, isAssistantToken, mcpAddresses, withinApprovalWindow } from "../_shared/assistants.ts";
+import { appName, connectionExpired, isAssistantToken, mcpAddresses, withinApprovalWindow } from "../_shared/assistants.ts";
 import { answer, boundedBody, requestId, RPC, rpcError, versionHeaderOk } from "../_shared/mcp-protocol.ts";
 import { assistantInstructions, MAX_REQUEST_BYTES, toolsFor } from "../_shared/mcp-tools.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
@@ -109,7 +109,7 @@ async function assistantCaller(request: Request): Promise<Caller | Response> {
         action: "assistant_disconnected",
         kind: "assistant",
         targetId: claims.client_id,
-        targetName: approval.clientName ?? "",
+        targetName: appName(approval.clientName),
         detail: "Connected 14 days ago, so it has to ask again.",
       });
     }
@@ -118,7 +118,7 @@ async function assistantCaller(request: Request): Promise<Caller | Response> {
   return {
     callerId: claims.sub,
     clientId: claims.client_id,
-    clientName: approval.clientName ?? "",
+    clientName: appName(approval.clientName),
     service: serviceOf(approval.redirectUris),
     serviceClient,
   };

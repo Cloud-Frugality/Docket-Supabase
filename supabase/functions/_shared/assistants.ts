@@ -58,6 +58,23 @@ export function parseAbilities(raw: unknown, field = "assistantAbilities"): { ok
 export const NOT_A_WEB_PAGE = "That app's return address isn't a web page.";
 export const REQUEST_GONE = "This request has run out. Start connecting again from the app.";
 
+/** The longest app name kept, shown or written to the log. */
+export const APP_NAME_LIMIT = 100;
+
+/**
+ * An app's name as it registered itself, made fit to show and log: anyone can register an app and call it
+ * anything, so line breaks, hidden characters and quotation marks become a space (they could fake lines in the
+ * log or close the quotes it is shown in), and a long one is cut, never through a character made of two.
+ */
+export function appName(raw: unknown): string {
+  const plain = String(raw ?? "")
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s"\u201C\u201D\u201E\u201F]+/gu, " ")
+    .trim();
+  if (plain.length === 0) return "An app";
+  const chars = Array.from(plain);
+  return chars.length <= APP_NAME_LIMIT ? plain : chars.slice(0, APP_NAME_LIMIT - 1).join("").trimEnd() + "\u2026";
+}
+
 /** A session must start within this long after the approval it is bound to. */
 export const APPROVAL_WINDOW_MINUTES = 15;
 /** A connection lasts this long from its approval, then the app has to ask again. */

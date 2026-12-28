@@ -28,6 +28,11 @@ const SAME_NAME = "A folder of that name is already here.";
 
 const isDuplicate = (error: unknown) => (error as { code?: string } | null)?.code === "23505";
 
+/** The database refuses a folder more than 50 deep (folder_depth_check), with its whole contents counted on a move. */
+const MAX_FOLDER_DEPTH = 50;
+const TOO_DEEP = `Folders can sit at most ${MAX_FOLDER_DEPTH} deep.`;
+const isTooDeep = (error: unknown) => String((error as { message?: string } | null)?.message ?? "").includes("folder_too_deep");
+
 /** POST { record, recordId, parentId?, name, standard?, custom? }: a new folder
  *  on a client or an engagement, or inside one of its folders. `standard`
  *  answers the standard fields on the folder form and `custom` its extra ones. */
@@ -71,6 +76,7 @@ export async function handleCreateFolder(ctx: MutationContext): Promise<Response
     .select("id, code")
     .single();
   if (isDuplicate(error)) return jsonResponse({ error: SAME_NAME }, request, 409);
+  if (isTooDeep(error)) return jsonResponse({ error: TOO_DEEP }, request, 400);
   // The client or engagement named isn't there.
   if ((error as { code?: string } | null)?.code === "23503") return jsonResponse({ error: "Record not found." }, request, 404);
   if (error || !data) return internalError(request, error, "create folder");
@@ -142,6 +148,7 @@ export async function handleMoveFolder(ctx: MutationContext): Promise<Response> 
   const { error } = await serviceClient.from("document_folders")
     .update({ parent_id: parentId, updated_at: new Date().toISOString(), updated_by: ctx.callerId }).eq("id", folder.id);
   if (isDuplicate(error)) return jsonResponse({ error: SAME_NAME }, request, 409);
+  if (isTooDeep(error)) return jsonResponse({ error: TOO_DEEP }, request, 400);
   if (error) return internalError(request, error, "move folder");
   return jsonResponse({ message: "Folder moved." }, request);
 }
@@ -291,6 +298,7 @@ async function moveFolderToRecord(ctx: MutationContext, folder: Row, from: { rec
     });
     if (error || done !== true) await putBack();
     if (isDuplicate(error) && clashOf(error) !== "name") return jsonResponse({ error: SAME_NAME }, request, 409);
+    if (isTooDeep(error)) return jsonResponse({ error: TOO_DEEP }, request, 400);
     if (error) return internalError(request, error, "move folder");
     return done === true ? null : jsonResponse({ error: "Something was added to this folder just now. Try again." }, request, 409);
   });
