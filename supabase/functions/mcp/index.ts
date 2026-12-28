@@ -9,6 +9,7 @@ import { appName, connectionExpired, isAssistantToken, mcpAddresses, withinAppro
 import { answer, boundedBody, requestId, RPC, rpcError, versionHeaderOk } from "../_shared/mcp-protocol.ts";
 import { assistantInstructions, MAX_REQUEST_BYTES, toolsFor } from "../_shared/mcp-tools.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
+import { noteRights } from "../_shared/permissions.ts";
 import { runTool, type ToolContext } from "./tools.ts";
 
 // Docket for assistants: the MCP server Claude, Copilot and the like work in Docket through, as the person
@@ -85,6 +86,8 @@ async function assistantCaller(request: Request): Promise<Caller | Response> {
   if (gate?.suspended === true) return json(request, SUSPENDED, 403);
   if (!isActiveStatus(gate?.status)) return json(request, { error: "Your account is disabled. Ask an administrator to enable it." }, 403);
   if (gate?.session !== true) return challenge(request, "This connection has ended. Connect again.");
+  // The caller's kept rights are used only while this version holds (permissions.ts).
+  noteRights(claims.sub, gate?.rights);
 
   const { data: bound, error: bindError } = await serviceClient.rpc("bind_assistant_session", {
     p_user: claims.sub,

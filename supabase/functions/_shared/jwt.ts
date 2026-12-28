@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.111.0";
 import { isAal2, isActiveStatus, readSessionId, SUSPENDED } from "./aal.ts";
+import { noteRights } from "./permissions.ts";
 import type { ServiceClient } from "./service-client.ts";
 
 export interface AuthResult {
@@ -86,7 +87,7 @@ export async function assertAuthorizedCaller(
     console.error("caller gate:", gateError.message);
     return { ok: false as const, status: 500, error: "Unable to check your account. Try again." };
   }
-  const { status, session, suspended } = (gate ?? {}) as { status?: unknown; session?: unknown; suspended?: unknown };
+  const { status, session, suspended, rights } = (gate ?? {}) as { status?: unknown; session?: unknown; suspended?: unknown; rights?: unknown };
   if (suspended === true) {
     return { ok: false as const, status: 403, ...SUSPENDED };
   }
@@ -96,6 +97,8 @@ export async function assertAuthorizedCaller(
   if (session !== true) {
     return { ok: false as const, status: 401, error: "Unauthorized." };
   }
+  // The caller's kept rights are used only while this version holds (permissions.ts).
+  noteRights(callerId, rights);
 
   return {
     ok: true as const,

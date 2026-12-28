@@ -66,7 +66,7 @@ export function parseCardList(raw: unknown): { ok: true; which: CardList } | Ref
 }
 
 /**
- * Unusual activity: someone whose files opened in the span (a download is an open) are at least this many times
+ * Unusual activity: someone whose files opened in the span (a download, a preview and an assistant's read all count) are at least this many times
  * their own usual, which is their last 90 days before it, scaled to the span's length.
  */
 export const UNUSUAL_TIMES = 5;

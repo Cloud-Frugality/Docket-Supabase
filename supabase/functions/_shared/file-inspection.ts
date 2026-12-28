@@ -914,30 +914,98 @@ function workbookFindings(book: Uint8Array): Finding[] {
       const chars = u16(book, at + 6);
       if (u16(book, at + 4) === 0 && chars !== 0x0401 && chars !== 0x3a01) found.push("template");
     }
+    // A name a link brings in. Its flags say it is a DDE item kept up to date or as a picture, or an OLE object
+    // or link, all of which start another program; any other name has them clear. Older workbooks have no link
+    // records, only these.
+    if (kind === 0x0023 && at + 6 <= book.length && (u16(book, at + 4) & 0x001e) !== 0) found.push("template");
   }
   return found;
 }
 
+/**
+ * Where a presentation's own index says its records are: Current User names the last edit, each edit names its
+ * directory of records and the edit before it. Read as well as every offset, as an object it points to may have
+ * a record head PowerPoint takes and the scan below does not.
+ */
+function persistOffsets(deck: Uint8Array, currentUser: Uint8Array | null): number[] {
+  if (!currentUser || currentUser.length < 20 || u16(currentUser, 2) !== 0x0ff6) return [];
+  const offsets: number[] = [];
+  const edits = new Set<number>();
+  const directories = new Set<number>();
+  // Each edit and each directory read once, so a chain that comes round again, or many edits naming one
+  // directory, can't take long.
+  for (let edit = u32(currentUser, 16); edit + 24 <= deck.length && u16(deck, edit + 2) === 0x0ff5 && !edits.has(edit); edit = u32(deck, edit + 16)) {
+    edits.add(edit);
+    const directory = u32(deck, edit + 20);
+    if (directories.has(directory) || directory + 8 > deck.length || u16(deck, directory + 2) !== 0x1772) continue;
+    directories.add(directory);
+    const end = Math.min(deck.length, directory + 8 + u32(deck, directory + 4));
+    // Each entry: a first record number and how many follow (the top 12 bits), then each one's offset.
+    for (let at = directory + 8; at + 4 <= end; ) {
+      const count = u32(deck, at) >>> 20;
+      at += 4;
+      for (let i = 0; i < count && at + 4 <= end; i++, at += 4) offsets.push(u32(deck, at));
+    }
+  }
+  return offsets;
+}
+
 /** The objects a presentation carries inside its main stream, each unpacked. Null for one that can't be opened. */
-async function presentationObjects(deck: Uint8Array, budget: { left: number }): Promise<(Uint8Array | null)[]> {
-  const objects: (Uint8Array | null)[] = [];
+async function presentationObjects(deck: Uint8Array, currentUser: Uint8Array | null, budget: { left: number }): Promise<(Uint8Array | null)[]> {
   // PowerPoint goes to each object by where it starts, as its directory of objects says, not by walking from one
   // record to the next, so one tucked inside another record's bytes is still opened. Every place that starts like
-  // an object's record (a version of 0, a kind of 0x1011) is read.
+  // an object's record (a version of 0, a kind of 0x1011, packed or not) is read, and so is every place the
+  // directory names that holds that kind with any other head.
+  const starts = new Map<number, boolean>();
   for (let at = deck.indexOf(0x11, 2); at >= 2; at = deck.indexOf(0x11, at + 1)) {
-    const start = at - 2;
+    const first = u16(deck, at - 2);
+    if (deck[at + 1] === 0x10 && at + 6 <= deck.length && (first === 0x0000 || first === 0x0010)) starts.set(at - 2, false);
+  }
+  for (const start of persistOffsets(deck, currentUser)) {
+    if (start + 8 <= deck.length && u16(deck, start + 2) === 0x1011 && !starts.has(start)) starts.set(start, true);
+  }
+  const objects: (Uint8Array | null)[] = [];
+  for (const [start, indexed] of [...starts].sort((a, b) => a[0] - b[0])) {
     const first = u16(deck, start);
-    if (deck[at + 1] !== 0x10 || start + 8 > deck.length || (first !== 0x0000 && first !== 0x0010)) continue;
     const body = deck.subarray(start + 8, Math.min(deck.length, start + 8 + u32(deck, start + 4)));
     const limit = Math.min(MAX_OBJECT_READ, budget.left);
-    // Packed when its first number says so: then four bytes of length, and the object deflated.
-    const object = limit <= 0 ? null : first === 0x0010 ? await inflate(body.subarray(4), "deflate", limit) : body.subarray(0, limit);
+    if (limit <= 0) {
+      objects.push(null);
+      break;
+    }
+    // Packed when its first number says so: then four bytes of length, and the object deflated. A head the scan
+    // doesn't know is read both ways, as which PowerPoint takes isn't written down.
+    const packed = first === 0x0000 ? null : await inflate(body.subarray(4), "deflate", limit);
+    const plain = first === 0x0010 ? null : body.subarray(0, limit);
     // Each costs something, so a deck of many can't be tried for free; one stopped at the limit wasn't read whole.
-    budget.left -= Math.max(1024, object?.length ?? body.length);
-    objects.push(object && object.length < limit ? object : null);
-    if (limit <= 0) break;
+    budget.left -= Math.max(1024, (first === 0x0000 ? 0 : (packed?.length ?? body.length)) + (plain?.length ?? 0));
+    if (first === 0x0010 || (indexed && packed)) objects.push(packed && packed.length < limit ? packed : null);
+    if (plain) objects.push(plain.length < limit ? plain : null);
   }
   return objects;
+}
+
+/**
+ * A file wrapped by Packager, which Office shows as an icon to double-click: a size, its label, where it came
+ * from, a temporary path and then its bytes. Null when the stream isn't laid out so (an older OLE object's own data).
+ */
+function packagedFile(native: Uint8Array): { name: string; data: Uint8Array } | null {
+  let at = 6;
+  const text = (): string | null => {
+    const end = native.indexOf(0, at);
+    if (end < 0 || end - at > 4096) return null;
+    const value = latin1(native.subarray(at, end));
+    at = end + 1;
+    return value;
+  };
+  const label = text();
+  const path = text();
+  if (label === null || path === null || at + 8 > native.length) return null;
+  at += 4 + 4 + u32(native, at + 4);
+  if (at + 4 > native.length) return null;
+  const size = u32(native, at);
+  if (at + 4 + size > native.length) return null;
+  return { name: label || path.slice(path.lastIndexOf("\\") + 1), data: native.subarray(at + 4, at + 4 + size) };
 }
 
 /** `budget` is what is left to read of the whole upload, shared with everything it is nested in. */
@@ -977,14 +1045,25 @@ async function inspectOle(bytes: Uint8Array, ending: string, depth = 0, budget =
   }
   // A program wrapped as a packaged object, which Office shows as an icon to double-click: Word and Excel
   // keep each in a stream of this name, wherever in the file it is embedded.
+  // The file inside is held to the rules it would be held to uploaded on its own, a PDF or an Office file included.
   for (const entry of named("\u0001Ole10Native")) {
     const object = whole(entry);
     if (object && namesProgram(object)) found.push("program");
+    const wrapped = object ? packagedFile(object) : null;
+    if (wrapped) found.push(...(await attachedFindings(wrapped.name, wrapped.data, depth + 1, budget)));
+  }
+  // An object some other program keeps as its own file, as Acrobat keeps an embedded PDF: checked as whatever it
+  // starts like.
+  for (const entry of named("CONTENTS")) {
+    const object = whole(entry);
+    if (object) found.push(...(await asWhatItIs(object, depth + 1, budget)));
   }
   // A presentation keeps its objects inside its main stream, packed. Each is a container of its own.
   for (const entry of named("PowerPoint Document")) {
     const deck = whole(entry, MAX_OBJECTS_READ);
-    for (const object of deck ? await presentationObjects(deck, budget) : []) {
+    const user = streams.find((e) => e.parent === entry.parent && e.name.toLowerCase() === "current user");
+    const currentUser = user ? file.read(user, 4096)?.data ?? null : null;
+    for (const object of deck ? await presentationObjects(deck, currentUser, budget) : []) {
       if (!object) found.push("unreadable");
       else if (matchesAt(object, OLE, 0)) found.push(...(await inspectOle(object, "", depth + 1, budget)).filter((f) => f !== "mismatch"));
       else if (namesProgram(object)) found.push("program");
@@ -1179,10 +1258,11 @@ function lengthEnd(bytes: Uint8Array, dictionary: number, stream: number, start:
   return matchesAt(bytes, END_STREAM, after) ? stop : -1;
 }
 
-// What a reader may unpack a stream with. Only FlateDecode (Fl for short) is unpacked here.
+// What a reader may unpack a stream with (pdf.js knows Brotli and the short JPX too). Only FlateDecode (Fl for
+// short) is unpacked here.
 const PDF_FILTERS = new Set([
   "FlateDecode", "Fl", "ASCIIHexDecode", "AHx", "ASCII85Decode", "A85", "LZWDecode", "LZW", "RunLengthDecode", "RL",
-  "CCITTFaxDecode", "CCF", "JBIG2Decode", "DCTDecode", "DCT", "JPXDecode", "Crypt",
+  "CCITTFaxDecode", "CCF", "JBIG2Decode", "DCTDecode", "DCT", "JPXDecode", "JPX", "BrotliDecode", "Crypt",
 ]);
 
 /**
@@ -1195,8 +1275,12 @@ function pdfInflations(bytes: Uint8Array, from: number, stream: number): number 
   let times: number | undefined;
   // Read by hand, a short way at a time: a pattern running from each /Filter[ to a "]" that never came took
   // time that grew with the square of the file.
-  for (let at = text.indexOf("/Filter"); at >= 0; at = text.indexOf("/Filter", at + 1)) {
-    let i = at + 7;
+  for (let at = text.indexOf("/F"); at >= 0; at = text.indexOf("/F", at + 1)) {
+    // pdf.js takes /F, the short name inline pictures use, as a stream's filter too. /F is also a file's name or
+    // an annotation's flags elsewhere, so it counts only when it names filters.
+    const short = at + 2 >= text.length || nameEnd.test(text[at + 2]);
+    if (!short && text.slice(at + 2, at + 7) !== "ilter") continue;
+    let i = at + (short ? 2 : 7);
     // /FilterX is another name.
     if (i < text.length && !nameEnd.test(text[i])) continue;
     while (i < text.length && PDF_SPACE.has(text.charCodeAt(i))) i++;
@@ -1204,13 +1288,16 @@ function pdfInflations(bytes: Uint8Array, from: number, stream: number): number 
     if (text[i] === "[") {
       const close = text.slice(i, i + 1024).indexOf("]");
       // A list that doesn't close soon, or holds another list, can't be followed here.
-      if (close < 0 || text.slice(i + 1, i + close).includes("[")) return null;
+      if (close < 0 || text.slice(i + 1, i + close).includes("[")) {
+        if (short) continue;
+        return null;
+      }
       value = text.slice(i, i + close + 1);
     } else if (text[i] === "/") {
       let j = i + 1;
       while (j < text.length && j - i < 128 && !nameEnd.test(text[j])) j++;
       value = text.slice(i, j);
-    } else if (/\d/.test(text[i] ?? "")) {
+    } else if (/\d/.test(text[i] ?? "") && !short) {
       // Kept in another object.
       return null;
     } else {
@@ -1218,7 +1305,9 @@ function pdfInflations(bytes: Uint8Array, from: number, stream: number): number 
     }
     const names = [...value.matchAll(/\/([^\s/[\]<>(){}%]*)/g)].map((n) => n[1]);
     // A list with more than names in it: can't be followed here.
-    if (value.startsWith("[") && value.slice(1, -1).replace(/\/[^\s/[\]<>(){}%]*/g, "").trim()) return null;
+    const onlyNames = !(value.startsWith("[") && value.slice(1, -1).replace(/\/[^\s/[\]<>(){}%]*/g, "").trim());
+    if (short && (!onlyNames || names.length === 0 || !names.every((name) => PDF_FILTERS.has(name)))) continue;
+    if (!onlyNames) return null;
     // A password handler's or a signature's /Filter is not a stream's.
     if (value.startsWith("/") && !PDF_FILTERS.has(names[0])) continue;
     if (!names.every((name) => name === "FlateDecode" || name === "Fl")) return null;

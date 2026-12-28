@@ -67,7 +67,7 @@ export async function readLog(ctx: AuditContext, params: URLSearchParams): Promi
   try {
     const firstPage = !cursor || !(await cursorIsOurs(secret, searched, cursor));
     // One more than the page, to know whether another follows.
-    const rows = await readRows(serviceClient, search, cursor, limit + 1);
+    const rows = await readRows(serviceClient, search, cursor, limit + 1, ctx.reader.auditor);
     const page = rows.slice(0, limit);
     // Each with where its item is now, so an opened line can go to it.
     const entries = await withItems(serviceClient, await toLines(serviceClient, page, { callerId, all: ctx.reader.auditor }));

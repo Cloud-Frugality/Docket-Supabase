@@ -20,7 +20,7 @@ import type { CategoryField } from "../_shared/document-fields.ts";
 import type { AssistantAbility } from "../_shared/assistants.ts";
 import { uploadKindOf } from "../_shared/upload-rules.ts";
 import { clientDocumentConfig, engagementDocumentConfig, type RecordContext } from "../_shared/record-documents.ts";
-import { endingOf, fileText, type FileText, MAX_UNPACKED, pdfRefusal } from "../_shared/file-text.ts";
+import { endingOf, fileText, type FileText, MAX_UNPACKED, pdfRefusal, withoutPictureFilters } from "../_shared/file-text.ts";
 import {
   answersByKey, auditEntry, boardPeopleListed, readableEmails, cardLink, cardsMatching, changesSomething, fileLink, imageType, matchPeople, MAX_IMAGE_BYTES, parseToolArgs, pickAllByName,
   pickByName, requiredAnswersRefusal, requiredFieldsRefusal, stagesAfter, textPart, toBase64, uploadBytes, type AuditLineIn, type Person, type Stage,
@@ -287,23 +287,53 @@ async function getFile(ctx: ToolContext, args: ToolArgs): Promise<ToolResult> {
 
 const READABLE = ["txt", "csv", "md", "json", "xml", "drawio", "docx", "xlsx", "pptx", "odt", "ods", "odp", "eml", "pdf"];
 
+// The longest a PDF's text read may take. pdf.js has no limit of its own, so a page built to be slow to read would
+// hold the worker; it is given up on between pieces of work once this has passed.
+const PDF_READ_MS = 20_000;
+const PDF_TOO_SLOW = "This PDF takes too long to read here. Open it in Docket instead.";
+
+class TooSlow extends Error {}
+
+/** The work's answer, or TooSlow once the deadline has passed. */
+function byDeadline<T>(work: Promise<T>, deadline: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new TooSlow()), Math.max(0, deadline - Date.now()));
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 /**
  * A PDF's words, through unpdf (pdf.js built to run without a browser). Loaded only when a PDF is read. Looked
- * over first (`pdfRefusal`), as pdf.js would unpack any stream whole, and read a page at a time up to a limit.
+ * over first (`pdfRefusal`), as pdf.js would unpack any stream whole, its picture packings taken out
+ * (`withoutPictureFilters`) and pictures left alone (`maxImageSize`), as text needs neither, and read a page at a
+ * time up to a text limit and a time limit.
  */
+/** As much of pdf.js's document and page as is read here. */
+interface PdfDocument {
+  numPages: number;
+  getPage(number: number): Promise<{ getTextContent(): Promise<{ items: unknown[] }>; cleanup(): void }>;
+  destroy(): Promise<void>;
+}
+
 async function pdfText(bytes: Uint8Array): Promise<FileText> {
   const refused = await pdfRefusal(bytes);
   if (refused) return { ok: false, error: refused };
+  const deadline = Date.now() + PDF_READ_MS;
   let pdf: { destroy(): Promise<void> } | undefined;
+  let gaveUp = false;
   try {
     const { getDocumentProxy } = await import("npm:unpdf@3.1.0");
-    const document = await getDocumentProxy(bytes);
+    const loading = getDocumentProxy(withoutPictureFilters(bytes), { maxImageSize: 1 }) as Promise<PdfDocument>;
+    // One that loads only after the deadline is closed as soon as it has.
+    loading.then((late) => (gaveUp ? late.destroy().catch(() => {}) : undefined), () => {});
+    const document = await byDeadline(loading, deadline);
     pdf = document;
     const pages: string[] = [];
     let length = 0;
     for (let number = 1; number <= document.numPages; number++) {
-      const page = await document.getPage(number);
-      const { items } = await page.getTextContent();
+      const page = await byDeadline(document.getPage(number), deadline);
+      const { items } = await byDeadline(page.getTextContent(), deadline);
       const words = (items as { str?: string; hasEOL?: boolean }[])
         .filter((item) => item.str !== undefined)
         .map((item) => `${item.str}${item.hasEOL ? "\n" : ""}`)
@@ -316,9 +346,14 @@ async function pdfText(bytes: Uint8Array): Promise<FileText> {
     // As unpdf's own mergePages gave it.
     return { ok: true, text: pages.join("\n").replace(/\s+/g, " ").trim() };
   } catch (error) {
+    if (error instanceof TooSlow) {
+      gaveUp = true;
+      return { ok: false, error: PDF_TOO_SLOW };
+    }
     console.error("pdf text:", error instanceof Error ? error.message : error);
     return { ok: false, error: "This PDF could not be read." };
   } finally {
+    // Destroying stops pdf.js's work on a page it was still reading.
     await pdf?.destroy().catch(() => {});
   }
 }

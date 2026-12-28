@@ -92,11 +92,18 @@ export async function checkedSearch(ctx: AuditContext, raw: Row): Promise<{ scop
 }
 
 /** A page of a scope's rows, newest first, after `cursor`. At most 1,000 a call. Throws on a read error. */
+/**
+ * When place names in a line's detail went in by id (place-refs.ts), so each reader is told only the ones they see.
+ * Older lines' details can name a place the reader doesn't see, so only an auditor's search looks in them.
+ */
+export const DETAIL_NAMES_BY_ID_FROM = "2026-12-28T15:00:00Z";
+
 export async function readRows(
   serviceClient: ServiceClient,
   search: { scope: CheckedScope; filters: AuditFilters; zone: string },
   cursor: AuditCursor | null,
   limit: number,
+  auditor: boolean,
 ): Promise<Row[]> {
   const { scope, filters, zone } = search;
   const { data, error } = await serviceClient.rpc("audit_entries", {
@@ -112,6 +119,7 @@ export async function readRows(
     p_before_at: cursor?.at ?? null,
     p_before_id: cursor?.id ?? null,
     p_limit: limit,
+    p_detail_from: auditor ? null : DETAIL_NAMES_BY_ID_FROM,
   });
   if (error) throw error;
   return (data ?? []) as Row[];

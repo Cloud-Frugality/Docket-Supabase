@@ -357,8 +357,10 @@ export async function drawioText(xml: string): Promise<string> {
 // pdf.js has no limit on what a stream unpacks to, so a PDF is looked over before it is handed to it: a small
 // stream that unpacks to gigabytes would fill the memory, and nothing can stop pdf.js once it has started.
 // Deflate is the packing pdf.js unpacks for text, so each stream is unpacked here as far as the limits go and
-// counted; the other packings it knows (LZW, run length, ASCII85 and hex) can't be told from their bytes, so a
-// PDF that names one is refused, as is an encrypted one, whose streams can't be read here at all.
+// counted; the other packings it knows (LZW, run length, ASCII85, hex and Brotli) can't be told from their bytes,
+// so a PDF that names one is refused, as is an encrypted one, whose streams can't be read here at all. The picture
+// packings (JPEG, JPEG 2000, JBIG2, fax) unpack to whatever size their own bytes say; text never needs them, so
+// their names are taken out before pdf.js sees the file (`withoutPictureFilters`).
 
 /** The most one of a PDF's streams may unpack to. */
 export const MAX_PDF_STREAM = 32 * 1024 * 1024;
@@ -370,15 +372,36 @@ export const PDF_PACKED = "This PDF is packed in a way that can't be read here. 
 
 const NAME_END = String.raw`(?![^\s/<>\[\]()%{}])`;
 const ENCRYPTED = new RegExp(String.raw`/Encrypt${NAME_END}`);
-const PACKINGS = new RegExp(String.raw`/(?:LZWDecode|RunLengthDecode|ASCII85Decode|ASCIIHexDecode|Crypt)${NAME_END}`);
+const PACKINGS = new RegExp(String.raw`/(?:LZWDecode|RunLengthDecode|ASCII85Decode|ASCIIHexDecode|BrotliDecode|Crypt)${NAME_END}`);
+// The picture packings, short names included, as pdf.js knows them.
+const PICTURE_FILTERS = new Set(["DCTDecode", "DCT", "JPXDecode", "JPX", "JBIG2Decode", "CCITTFaxDecode", "CCF"]);
+const PICTURE_PACKINGS = new RegExp(String.raw`/(?:${[...PICTURE_FILTERS].join("|")})${NAME_END}`);
 // The short names only where a name can follow, so three letters in packed bytes are not taken for one.
 const SHORT_PACKINGS = new RegExp(String.raw`(?:[\s\[\]>)}]|obj|/[^\s/<>\[\]()%{}]+)/(?:LZW|RL|A85|AHx)${NAME_END}`);
 
+const plainPdfNames = (text: string) =>
+  text.includes("#") ? text.replace(/#([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))) : text;
+
 /** Why some of a PDF's text stops it being read, or null. `#41` in a name stands for `A`, so those are read first. */
 function refusedName(text: string): string | null {
-  const names = text.includes("#") ? text.replace(/#([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))) : text;
+  const names = plainPdfNames(text);
   if (ENCRYPTED.test(names)) return PDF_LOCKED;
   return PACKINGS.test(names) || SHORT_PACKINGS.test(names) ? PDF_PACKED : null;
+}
+
+/**
+ * Whether unpacked bytes may be an object stream: pdf.js reads one from two whole numbers at its start, after
+ * any spaces and comments. A page's contents usually start otherwise, but can start with numbers too.
+ */
+function mayHoldObjects(text: string): boolean {
+  let at = 0;
+  for (;;) {
+    while (at < text.length && /\s|\0/.test(text[at])) at++;
+    if (text[at] !== "%") break;
+    // However long the comment: pdf.js skips it all.
+    while (at < text.length && text[at] !== "\n" && text[at] !== "\r") at++;
+  }
+  return /^[+\-.]?\d/.test(text.slice(at, at + 2));
 }
 
 /** Whether bytes start as pdf.js takes deflate to start (it doesn't look at the window size, as zlib does). */
@@ -451,8 +474,12 @@ async function countStream(bytes: Uint8Array, region: Uint8Array, budget: PdfBud
   if (budget.reads <= 0) return PDF_PACKED;
   if (found.out === null) return PDF_TOO_BIG;
   budget.left -= found.out.length;
-  const why = refusedName(new TextDecoder("latin1").decode(found.out));
+  const text = new TextDecoder("latin1").decode(found.out);
+  const why = refusedName(text);
   if (why) return why;
+  // A stream's own dictionary is never in an object stream, so a picture packing named in one is a filter given
+  // by reference (/Filter 12 0 R), which can't be taken out of packed bytes as `withoutPictureFilters` does.
+  if (mayHoldObjects(text) && PICTURE_PACKINGS.test(plainPdfNames(text))) return PDF_PACKED;
   return depth < 3 ? countStream(found.out, found.out, budget, depth + 1) : null;
 }
 
@@ -476,6 +503,37 @@ export async function pdfRefusal(bytes: Uint8Array): Promise<string | null> {
     if (refused) return refused;
   }
   return null;
+}
+
+const PDF_NAME_ENDS = new Set([0, 9, 10, 12, 13, 32, 37, 40, 41, 47, 60, 62, 91, 93, 123, 125]);
+const hexDigit = (b: number) => (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66);
+
+/**
+ * A copy of a PDF with every picture packing's name (/DCTDecode, /JPX, /CCITTFax#44ecode...) written over with
+ * X's of the same length, so nothing moves. pdf.js passes a filter it doesn't know over, leaving the bytes as
+ * they are, so a page or font marked as a picture can't be unpacked to a size its own bytes make up. Pictures
+ * themselves are never unpacked for text. Names are found as pdf.js reads them, wherever they are, so one an
+ * indirect /Filter points to is caught too; one inside packed bytes is refused by `pdfRefusal`.
+ */
+export function withoutPictureFilters(bytes: Uint8Array): Uint8Array {
+  let out: Uint8Array | null = null;
+  for (let at = bytes.indexOf(0x2f); at >= 0; at = bytes.indexOf(0x2f, at + 1)) {
+    let name = "";
+    let end = at + 1;
+    // The longest picture name is 14 letters, 42 bytes written all in #xx.
+    for (; end < bytes.length && end - at <= 43 && !PDF_NAME_ENDS.has(bytes[end]); end++) {
+      if (bytes[end] === 0x23 && end + 2 < bytes.length && hexDigit(bytes[end + 1]) && hexDigit(bytes[end + 2])) {
+        name += String.fromCharCode(Number.parseInt(String.fromCharCode(bytes[end + 1], bytes[end + 2]), 16));
+        end += 2;
+      } else {
+        name += String.fromCharCode(bytes[end]);
+      }
+    }
+    if (!PICTURE_FILTERS.has(name) || (end < bytes.length && !PDF_NAME_ENDS.has(bytes[end]))) continue;
+    out ??= bytes.slice();
+    out.fill(0x58, at + 1, end);
+  }
+  return out ?? bytes;
 }
 
 // ---------------------------------------------------------------- the file

@@ -25,7 +25,7 @@ export const exportLog = async (ctx: AuditContext): Promise<Response> => {
     let more = true;
     while (more && rows.length <= MAX_EXPORT_ROWS) {
       const last = rows[rows.length - 1];
-      const page = await readRows(serviceClient, search, last ? { at: String(last.at), id: Number(last.id) } : null, 1000);
+      const page = await readRows(serviceClient, search, last ? { at: String(last.at), id: Number(last.id) } : null, 1000, ctx.reader.auditor);
       rows.push(...page);
       more = page.length === 1000;
     }

@@ -89,15 +89,32 @@ export interface CallerContext {
 }
 
 /**
- * How long a caller's context is kept by this instance of the function. Short, because a forget only
- * reaches the instance that made the change: a role, team or share taken away elsewhere still works here
- * until this runs out. A few seconds still covers the several checks one request makes and the burst of
- * reads the app sends as a window is drawn.
+ * How long a caller's context is kept by this instance of the function, at most. A kept one is also used only
+ * while the caller's rights version (`caller_gate`'s `rights`, read at the start of every request) is still the
+ * one it was read under: anything that changes what `caller_context` says about someone moves their version on,
+ * so a role, team or share taken away in another instance is seen at that instance's next request. The few
+ * seconds still bound what no version tracks (an access that runs out by its date), and cover the several
+ * checks one request makes and the burst of reads the app sends as a window is drawn.
  */
 export const CONTEXT_SECONDS = 5;
-const contexts = new Map<string, { until: number; context: CallerContext }>();
+const contexts = new Map<string, { until: number; rights: number; context: CallerContext }>();
 // Counts the forgets, so a read that started before one can't put its older answer back after it.
 let generation = 0;
+// The highest rights version each caller's gate has shown this instance. Versions only rise, so keeping the
+// highest means a gate answer that arrives late can't bring back an older one.
+const rightsSeen = new Map<string, number>();
+
+/**
+ * Notes the rights version the gate read for a caller (`caller_gate`'s `rights`). Called by the gate on every
+ * request. A database without versions sends none, and then nothing is kept for that caller.
+ */
+export function noteRights(callerId: string, rights: unknown): void {
+  if (typeof rights !== "number" || !Number.isFinite(rights)) {
+    rightsSeen.delete(callerId);
+    return;
+  }
+  rightsSeen.set(callerId, Math.max(rights, rightsSeen.get(callerId) ?? rights));
+}
 
 /** Forgets every kept context, so the next read asks the database: before a change, and in the tests. */
 export function forgetCallerContexts(): void {
@@ -106,14 +123,16 @@ export function forgetCallerContexts(): void {
 }
 
 /**
- * The caller's context, kept for a few seconds. Null when it can't be read; the callers fail closed.
+ * The caller's context, kept for a few seconds while their rights version holds. Null when it can't be read; the callers fail closed.
  * `fresh` asks the database whatever is kept: every request that changes something passes it (or forgets
  * first), so someone just demoted can't use the old rights to give themselves lasting ones.
  */
 export async function callerContext(serviceClient: Pick<ServiceClient, "rpc">, callerId: string, fresh = false): Promise<CallerContext | null> {
   if (fresh) forgetCallerContexts();
+  // Taken before the read, so the version kept with the answer is never newer than what it read.
+  const rights = rightsSeen.get(callerId);
   const kept = contexts.get(callerId);
-  if (kept && kept.until > Date.now()) return kept.context;
+  if (kept && kept.until > Date.now() && kept.rights === rights) return kept.context;
   const asked = generation;
   const { data, error } = await serviceClient.rpc("caller_context", { p_user: callerId });
   if (error || !data || typeof data !== "object") {
@@ -135,7 +154,8 @@ export async function callerContext(serviceClient: Pick<ServiceClient, "rpc">, c
     organisation: raw.organisation && typeof raw.organisation === "object" ? raw.organisation as Record<string, unknown> : null,
     reachIds: [...new Set([...ids(access.addedIds), ...ids(access.sharedIds)])],
   };
-  if (asked === generation) contexts.set(callerId, { until: Date.now() + CONTEXT_SECONDS * 1000, context });
+  // With no version from the gate there is no telling when the rights change, so nothing is kept.
+  if (asked === generation && rights !== undefined) contexts.set(callerId, { until: Date.now() + CONTEXT_SECONDS * 1000, rights, context });
   return context;
 }
 
