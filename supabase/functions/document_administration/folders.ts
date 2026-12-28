@@ -15,6 +15,7 @@ import { placeFor, placesFor } from "../_shared/document-access-load.ts";
 import { LEAVES_RESTRICTION, LEAVING_RESTRICTION, leavesRestriction } from "../_shared/document-access.ts";
 import { logDocumentEvent } from "../_shared/document-events-log.ts";
 import { audited } from "../_shared/audit-guard.ts";
+import { placeRef, type PlaceKind } from "../_shared/place-refs.ts";
 import { ENTITY, fileableTarget, folderOwner, foldersOffRefusal, handleMoveDocument, isRegister, namedFolder, namedPlace, onRecord, REGISTER, type MutationContext, type Row } from "../_shared/document-actions.ts";
 
 /** Folders are kept by whoever may change every document. Null to proceed. */
@@ -181,13 +182,11 @@ async function moveFolderToRecord(ctx: MutationContext, folder: Row, from: { rec
     return jsonResponse({ error: "A folder can only move within its team." }, request, 403);
   }
   let parentId: string | null = null;
-  let parentName: string | null = null;
   if (payload.parentId !== null && payload.parentId !== undefined) {
     const parent = await namedFolder(ctx, payload.parentId);
     if (parent instanceof Response) return parent;
     if (parent[folderOwner(toRecord)] !== toId) return jsonResponse({ error: "That folder is not on the place the folder is going to." }, request, 400);
     parentId = String(parent.id);
-    parentName = String(parent.name);
   } else {
     const place = await namedPlace(ctx, toRecord, toId, "write");
     if (place instanceof Response) return place;
@@ -256,7 +255,8 @@ async function moveFolderToRecord(ctx: MutationContext, folder: Row, from: { rec
     kind: "folder",
     targetId: String(folder.id),
     targetName: String(folder.name),
-    detail: `To "${target.name}"${parentName ? `, "${parentName}"` : ""}${familyIds.length > 0 ? `, with ${familyIds.length} files` : ""}`,
+    // Places by id, never by name: each reader is told only the names of places they see (place-refs.ts).
+    detail: `To ${placeRef(toRecord as PlaceKind, toId)}${parentId ? `, ${placeRef("folder", parentId)}` : ""}${familyIds.length > 0 ? `, with ${familyIds.length} files` : ""}`,
     clientId: typeof folder.client_id === "string" ? folder.client_id : null,
     engagementId: typeof folder.engagement_id === "string" ? folder.engagement_id : null,
   };
@@ -297,7 +297,7 @@ async function moveFolderToRecord(ctx: MutationContext, folder: Row, from: { rec
   if (failed) return failed;
   for (const v of named.values()) {
     await logDocumentEvent(serviceClient, { record: toRecord, id: v.id, family_id: v.file_id, file_name: v.file_name }, "moved", callerId,
-      `With the folder "${folder.name}" to "${target.name}". Approval starts again.`);
+      `With the folder ${placeRef("folder", String(folder.id))} to ${placeRef(toRecord as PlaceKind, toId)}. Approval starts again.`);
   }
   return jsonResponse({ message: "Folder moved.", moved: familyIds.length }, request);
 }
@@ -412,7 +412,7 @@ export async function handleDeleteFolder(ctx: MutationContext): Promise<Response
   });
   if (failed) return failed;
   for (const v of versions.data) {
-    await logDocumentEvent(serviceClient, { record, id: v.id, family_id: v.file_id, file_name: v.file_name }, "removed", callerId, `With the folder "${folder.name}"`);
+    await logDocumentEvent(serviceClient, { record, id: v.id, family_id: v.file_id, file_name: v.file_name }, "removed", callerId, "With its folder, which was deleted");
   }
   return jsonResponse({ message: "Folder deleted.", removed: fileIds.length }, request);
 }

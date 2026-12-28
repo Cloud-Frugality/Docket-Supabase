@@ -13,7 +13,8 @@ Deno.serve((request) =>
   const ctx: RecordContext = {
     serviceClient,
     callerId,
-    teams: await callerTeams(serviceClient, callerId),
+    // Fresh for a change: owners are chosen on team-admin rights, and a kept copy could outlive a demotion.
+    teams: await callerTeams(serviceClient, callerId, request.method !== "GET"),
   };
 
   const denyIfNotOwnEngagement = (engagementId: string) => ownEngagementRefusal(ctx, request, engagementId);

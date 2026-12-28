@@ -92,6 +92,15 @@ function zoneParts(at: Date, timeZone: string): { y: number; m: number; d: numbe
 }
 
 /**
+ * The teams whose members an alert's manager is told by name: a team's roster is for its own members and global
+ * admins, as the Users and Teams page has it, so managing one place opens no other team's. The rest are named and
+ * counted only.
+ */
+export function rosterTeams(teamIds: readonly string[], caller: { globalAdmin: boolean; teamIds: readonly string[] }): string[] {
+  return caller.globalAdmin ? [...teamIds] : teamIds.filter((id) => caller.teamIds.includes(id));
+}
+
+/**
  * The moment the latest daily summary was due, at or before `now`: today at DAILY_HOUR in the organisation's
  * zone once that hour has come, else yesterday's. Each summary covers the day up to this moment.
  */

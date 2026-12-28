@@ -5,6 +5,7 @@ import { callerLevel, LEVEL_OWN } from "../_shared/permissions.ts";
 import { clientsFor, engagementsFor, registerFor } from "../_shared/document-access-load.ts";
 import { boardLevel, BOARDS_OFF, homeSeen, type AccessEntry, type AccessKind } from "../_shared/boards.ts";
 import { writeAudit } from "../_shared/audit.ts";
+import { removedFileReadable } from "../_shared/document-handlers.ts";
 import { getEnvVars } from "../_shared/env.ts";
 import {
   cursorIsOurs, dashboardFilterText, DASHBOARD_SCOPE, HISTORY_KINDS, MAX_AUDIT_PEOPLE, MAX_ITEM_ENTRIES, parseCursor, parseDashboardFilter, parseLimit, recordHistoryRefusal, searchText, signedCursor,
@@ -69,7 +70,7 @@ export async function readLog(ctx: AuditContext, params: URLSearchParams): Promi
     const rows = await readRows(serviceClient, search, cursor, limit + 1);
     const page = rows.slice(0, limit);
     // Each with where its item is now, so an opened line can go to it.
-    const entries = await withItems(serviceClient, await toLines(serviceClient, page));
+    const entries = await withItems(serviceClient, await toLines(serviceClient, page, { callerId, all: ctx.reader.auditor }));
     if (firstPage) {
       await writeAudit(serviceClient, {
         actor: callerId,
@@ -183,7 +184,10 @@ export async function readCardList(ctx: AuditContext, params: URLSearchParams): 
   }
 }
 
-/** The file an id names (a version's or the file's own), if the caller may see it. Throws on a read error. */
+/**
+ * The file an id names (a version's or the file's own), if the caller may see it: one removed altogether only
+ * if the recycle bin shows it to them, as its own history has it. Throws on a read error.
+ */
 async function seenFile(ctx: AuditContext, id: string): Promise<string | null> {
   const level = await callerLevel(ctx.serviceClient, ctx.callerId, "Documents", "read");
   if (level === 0) return null;
@@ -191,7 +195,17 @@ async function seenFile(ctx: AuditContext, id: string): Promise<string | null> {
   for (const column of ["family_id", "id"]) {
     const { data, error } = await registerFor(ctx.serviceClient, ctx.callerId, "family_id", undefined, level === LEVEL_OWN).eq(column, id).limit(1);
     if (error) throw error;
-    if (typeof data?.[0]?.family_id === "string") return data[0].family_id;
+    const familyId = data?.[0]?.family_id;
+    if (typeof familyId !== "string") continue;
+    const versions = await registerFor(ctx.serviceClient, ctx.callerId, "archived_at, uploaded_by, file_uploaded_by", undefined, level === LEVEL_OWN)
+      .eq("family_id", familyId);
+    if (versions.error) throw versions.error;
+    const rows = (versions.data ?? []) as Row[];
+    if (rows.some((r) => r.archived_at) &&
+      !(await removedFileReadable(ctx.serviceClient, ctx.callerId, level, familyId, rows.flatMap((r) => [r.uploaded_by, r.file_uploaded_by])))) {
+      return null;
+    }
+    return familyId;
   }
   return null;
 }
@@ -261,7 +275,7 @@ export async function readItem(ctx: AuditContext, params: URLSearchParams): Prom
       .eq("target_kind", kind).eq("target_id", targetId)
       .order("at", { ascending: false }).order("id", { ascending: false }).limit(MAX_ITEM_ENTRIES);
     if (error) throw error;
-    return jsonResponse({ entries: await toLines(serviceClient, (data ?? []) as Row[]) }, request);
+    return jsonResponse({ entries: await toLines(serviceClient, (data ?? []) as Row[], { callerId: ctx.callerId, all: ctx.reader.auditor }) }, request);
   } catch (error) {
     return internalError(request, error, "audit item");
   }

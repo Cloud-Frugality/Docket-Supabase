@@ -88,19 +88,33 @@ export interface CallerContext {
   reachIds: string[];
 }
 
-/** How long a caller's context is kept by this instance of the function. */
-export const CONTEXT_SECONDS = 30;
+/**
+ * How long a caller's context is kept by this instance of the function. Short, because a forget only
+ * reaches the instance that made the change: a role, team or share taken away elsewhere still works here
+ * until this runs out. A few seconds still covers the several checks one request makes and the burst of
+ * reads the app sends as a window is drawn.
+ */
+export const CONTEXT_SECONDS = 5;
 const contexts = new Map<string, { until: number; context: CallerContext }>();
+// Counts the forgets, so a read that started before one can't put its older answer back after it.
+let generation = 0;
 
 /** Forgets every kept context, so the next read asks the database: before a change, and in the tests. */
 export function forgetCallerContexts(): void {
   contexts.clear();
+  generation++;
 }
 
-/** The caller's context, kept for 30 seconds. Null when it can't be read; the callers fail closed. */
-export async function callerContext(serviceClient: Pick<ServiceClient, "rpc">, callerId: string): Promise<CallerContext | null> {
+/**
+ * The caller's context, kept for a few seconds. Null when it can't be read; the callers fail closed.
+ * `fresh` asks the database whatever is kept: every request that changes something passes it (or forgets
+ * first), so someone just demoted can't use the old rights to give themselves lasting ones.
+ */
+export async function callerContext(serviceClient: Pick<ServiceClient, "rpc">, callerId: string, fresh = false): Promise<CallerContext | null> {
+  if (fresh) forgetCallerContexts();
   const kept = contexts.get(callerId);
   if (kept && kept.until > Date.now()) return kept.context;
+  const asked = generation;
   const { data, error } = await serviceClient.rpc("caller_context", { p_user: callerId });
   if (error || !data || typeof data !== "object") {
     // Visible in function logs; the caller just sees a denial (fail closed).
@@ -121,7 +135,7 @@ export async function callerContext(serviceClient: Pick<ServiceClient, "rpc">, c
     organisation: raw.organisation && typeof raw.organisation === "object" ? raw.organisation as Record<string, unknown> : null,
     reachIds: [...new Set([...ids(access.addedIds), ...ids(access.sharedIds)])],
   };
-  contexts.set(callerId, { until: Date.now() + CONTEXT_SECONDS * 1000, context });
+  if (asked === generation) contexts.set(callerId, { until: Date.now() + CONTEXT_SECONDS * 1000, context });
   return context;
 }
 
@@ -152,13 +166,15 @@ export interface CallerTeams {
 /**
  * The caller's teams, for the team rules on top of the access roles. A global
  * admin is anyone with Users & Access Roles write at All. Fails closed: an
- * unreadable context means no teams.
+ * unreadable context means no teams. `fresh` reads them from the database, as
+ * anything that changes who has access must.
  */
 export async function callerTeams(
   serviceClient: Pick<ServiceClient, "rpc">,
   callerId: string,
+  fresh = false,
 ): Promise<CallerTeams> {
-  const context = await callerContext(serviceClient, callerId);
+  const context = await callerContext(serviceClient, callerId, fresh);
   const teams = context?.teams ?? [];
   return {
     globalAdmin: context?.globalAdmin === true,

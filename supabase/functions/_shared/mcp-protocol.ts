@@ -131,3 +131,33 @@ export function requestId(body: unknown): Id {
     ? (body as Record<string, string | number>).id
     : null;
 }
+
+/**
+ * A request's body as text, read no further than `max` bytes: null when it says or turns out to be longer,
+ * so a huge body is turned away before it is held whole.
+ */
+export async function boundedBody(request: Request, max: number): Promise<string | null> {
+  const said = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(said) && said > max) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.length;
+  }
+  return new TextDecoder().decode(bytes);
+}

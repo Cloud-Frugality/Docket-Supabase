@@ -23,6 +23,7 @@ import { LEAVES_RESTRICTION, LEAVING_RESTRICTION, leavesRestriction, pathInReach
 import { fileCanEdit, loadReach, placeFor, placeHold, registerFor, type Place } from "./document-access-load.ts";
 import { fileEntry, logDocumentEvent } from "./document-events-log.ts";
 import { audited } from "./audit-guard.ts";
+import { placeRef, type PlaceKind } from "./place-refs.ts";
 import { allowedDocumentTypes } from "./document-categories.ts";
 import { leaveRefusal, mayFileOnClient, mayFileOnEngagement, moveTeamRefusal, type Mover } from "./document-move.ts";
 
@@ -341,7 +342,6 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
     !!latest && await fileNameTaken(serviceClient, REGISTER[toRecord], toId, folder, String(latest.file_name), String(row.family_id));
 
   let folderId: string | null = null;
-  let folderName: string | null = null;
   if (payload.folderId !== null && payload.folderId !== undefined) {
     const folder = await namedFolder(ctx, payload.folderId);
     if (folder instanceof Response) return folder;
@@ -349,7 +349,6 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
       return jsonResponse({ error: "That folder is not on the place the file is going to." }, request, 400);
     }
     folderId = String(folder.id);
-    folderName = String(folder.name);
   }
 
   // `check` asks only whether the file may go, for a folder moving with its files: their names go with them.
@@ -385,7 +384,8 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
     // Another file took the name there between the check and now.
     if (clashOf(error) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
     if (error) return internalError(request, error, "move document");
-    await logDocumentEvent(serviceClient, row, "moved", callerId, folderName ? `To "${folderName}"` : "Out of its folder");
+    // Places by id, never by name: the file's readers needn't see where it went (place-refs.ts).
+    await logDocumentEvent(serviceClient, row, "moved", callerId, folderId ? `To ${placeRef("folder", folderId)}` : "Out of its folder");
     return jsonResponse({ message: "Document moved." }, request);
   }
 
@@ -459,7 +459,7 @@ export async function handleMoveDocument(ctx: MutationContext): Promise<Response
     { ...row, record: toRecord },
     "moved",
     callerId,
-    `From "${row.record_name}" to "${target.name}"${folderName ? `, "${folderName}"` : ""}. Approval starts again.`,
+    `From ${placeRef(fromRecord as PlaceKind, String(row.record_id))} to ${placeRef(toRecord as PlaceKind, toId)}${folderId ? `, ${placeRef("folder", folderId)}` : ""}. Approval starts again.`,
   );
   return jsonResponse({ message: "Document moved." }, request);
 }
@@ -566,7 +566,6 @@ export async function handleCopyDocument(ctx: MutationContext): Promise<Response
   const toId = to ? String(to.recordId) : String(source.record_id);
   if (!isRegister(toRecord) || !isUuid(toId)) return jsonResponse({ error: "Invalid destination." }, request, 400);
   let folderId: string | null = null;
-  let folderName: string | null = null;
   if (payload.folderId !== null && payload.folderId !== undefined) {
     const folder = await namedFolder(ctx, payload.folderId);
     if (folder instanceof Response) return folder;
@@ -574,7 +573,6 @@ export async function handleCopyDocument(ctx: MutationContext): Promise<Response
       return jsonResponse({ error: "That folder is not on the place the file is going to." }, request, 400);
     }
     folderId = String(folder.id);
-    folderName = String(folder.name);
   }
   // A copy is a new file there, so it needs what adding one needs.
   const target = await fileableTarget(ctx, toRecord, toId);
@@ -632,13 +630,14 @@ export async function handleCopyDocument(ctx: MutationContext): Promise<Response
     if (clashOf(insertError) === "name") return jsonResponse({ error: SAME_FILE_NAME }, request, 409);
     return internalError(request, insertError, "copy document");
   }
-  const where = `"${target.name}"${folderName ? `, "${folderName}"` : ""}`;
+  // Places by id, never by name: each file's readers are told only the names of places they see (place-refs.ts).
+  const where = `${placeRef(toRecord as PlaceKind, toId)}${folderId ? `, ${placeRef("folder", folderId)}` : ""}`;
   await logDocumentEvent(
     serviceClient,
     { record: toRecord, id: inserted.id, family_id: inserted.family_id, file_name: source.file_name },
     "copied",
     callerId,
-    `From "${source.record_name}"`,
+    `From ${placeRef(fromRecord as PlaceKind, String(source.record_id))}`,
   );
   await logDocumentEvent(serviceClient, source, "copied", callerId, `To ${where}`);
   return jsonResponse({ message: "Document copied.", id: inserted.id }, request);

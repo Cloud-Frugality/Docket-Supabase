@@ -9,6 +9,7 @@ import {
 } from "../_shared/audit-rules.ts";
 import { itemNow, type ItemNow } from "../_shared/dashboard-rules.ts";
 import { isUuid } from "../_shared/validation.ts";
+import { placeSight, shownDetail } from "../_shared/place-refs.ts";
 
 // The audit log's function: what every handler is given, and how a scope is checked and its lines are read.
 
@@ -116,8 +117,12 @@ export async function readRows(
   return (data ?? []) as Row[];
 }
 
-/** Rows as the app is sent them, with the names of the places they name as they are called now. Throws on a read error. */
-export async function toLines(serviceClient: ServiceClient, rows: readonly Row[]): Promise<AuditLine[]> {
+/**
+ * Rows as the app is sent them, with the names of the places they name as they are called now. A place a line's
+ * detail names (a copy's or a move's) is named only to a reader who sees it, or to an auditor (`viewer.all`).
+ * Throws on a read error.
+ */
+export async function toLines(serviceClient: ServiceClient, rows: readonly Row[], viewer: { callerId: string; all: boolean }): Promise<AuditLine[]> {
   const named = async (table: string, column: string): Promise<Map<string, string>> => {
     const ids = [...new Set(rows.map((r) => r[column]).filter((id): id is string => typeof id === "string"))];
     if (ids.length === 0) return new Map();
@@ -129,7 +134,9 @@ export async function toLines(serviceClient: ServiceClient, rows: readonly Row[]
     named("teams", "team_id"), named("clients", "client_id"), named("engagements", "engagement_id"), named("boards", "board_id"),
   ]);
   const names: PlaceNames = { teams, clients, engagements, boards };
-  return rows.map((row) => entryOf(row, names));
+  const lines = rows.map((row) => entryOf(row, names));
+  const sight = await placeSight(serviceClient, viewer, lines);
+  return lines.map((line) => ({ ...line, detail: shownDetail(line.action, line.detail, sight) }));
 }
 
 /**

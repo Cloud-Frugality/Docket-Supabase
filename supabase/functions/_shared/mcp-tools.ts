@@ -64,6 +64,11 @@ export const MAX_AUDIT_LINES = 100;
 export const MAX_AUDIT_DETAIL = 1000;
 /** Base64 of the largest file, with room for line breaks. */
 const MAX_BASE64 = Math.ceil(MAX_UPLOAD_BYTES / 3) * 4 + 200_000;
+/**
+ * The largest request the mcp function reads: one upload's base64 and room for the rest. Checked before the
+ * body is read whole, so a huge one never fills the memory, and a batch can't carry several uploads at once.
+ */
+export const MAX_REQUEST_BYTES = MAX_BASE64 + 2 * 1024 * 1024;
 const MAX_NAME = 200;
 const MAX_FILE_NAME = 255;
 const MAX_PERSON = 320;
@@ -943,6 +948,15 @@ export function boardPeopleListed(people: readonly Person[], emailShown: Readonl
 }
 
 /**
+ * People with only the emails the caller may read (`shown`: their ids, or "all"), the rest left empty. Every
+ * list matchPeople names people from goes through this, so a guessed address of someone whose email the caller
+ * can't read is refused as one that is nobody's, never confirmed.
+ */
+export function readableEmails(people: readonly Person[], shown: ReadonlySet<string> | "all"): Person[] {
+  return people.map((p) => (shown === "all" || shown.has(p.id) ? { ...p } : { ...p, email: "" }));
+}
+
+/**
  * The people named, by email or by name, among those given (`among` says who they are, for the message): each
  * must be exactly one of them. Their ids, or why not, naming who could not be found or was matched twice.
  */
@@ -950,7 +964,7 @@ export function matchPeople(people: readonly Person[], asked: readonly string[],
   const ids: string[] = [];
   for (const who of asked) {
     const wanted = who.trim().toLowerCase();
-    const byEmail = people.filter((p) => p.email.toLowerCase() === wanted);
+    const byEmail = wanted ? people.filter((p) => p.email && p.email.toLowerCase() === wanted) : [];
     const found = byEmail.length ? byEmail : people.filter((p) => p.name.trim().toLowerCase() === wanted);
     if (found.length === 0) return { ok: false, error: `"${who}" is not one of ${among}. Use their email address, or their full name as Docket shows it.` };
     if (found.length > 1) return { ok: false, error: `More than one of ${among} is called "${who}". Use their email address.` };

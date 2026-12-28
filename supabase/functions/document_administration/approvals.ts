@@ -11,6 +11,7 @@ import { inspectionRefusal } from "../_shared/document-rules.ts";
 import { APPROVAL_DECISIONS, APPROVAL_STATES, approvalRight, approveCounts, isHeld, MAX_DECISION_COMMENT, nextApprovalFor, outstandingApprovers, retainUntil, submitRefusal, type ApprovalRight } from "../_shared/file-approval.ts";
 import { loadRouting, type Routing } from "../_shared/approval-routing.ts";
 import { pathInReach } from "../_shared/document-access.ts";
+import { removedFileReadable } from "../_shared/document-handlers.ts";
 import { placeHold } from "../_shared/document-access-load.ts";
 import { logDocumentEvent } from "../_shared/document-events-log.ts";
 import { ENTITY, isRegister, namedFile, orgToday, readRegisterRow, REGISTER_COLUMNS, type MutationContext, type Row } from "../_shared/document-actions.ts";
@@ -182,6 +183,14 @@ export async function handleApproval(reader: Reader, request: Request, params: U
   const { row, error } = await readRegisterRow(serviceClient, callerId, record, documentId);
   if (error) return internalError(request, error, "read document");
   if (!row) return jsonResponse({ error: "Document not found." }, request, 404);
+  // A file removed altogether is only for whoever the recycle bin shows it to, as its history and facts are.
+  try {
+    if (row.archived_at && !(await removedFileReadable(serviceClient, callerId, readLevel, row.family_id, [row.uploaded_by, row.file_uploaded_by]))) {
+      return jsonResponse({ error: "Document not found." }, request, 404);
+    }
+  } catch (removedError) {
+    return internalError(request, removedError, "read document state");
+  }
 
   const [standing, writeLevel, deleteLevel, today, given, above, kept] = await Promise.all([
     standingOn(serviceClient, callerId, row),

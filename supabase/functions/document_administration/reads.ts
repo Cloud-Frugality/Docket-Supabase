@@ -15,6 +15,7 @@ import { pathInReach } from "../_shared/document-access.ts";
 import { registerFor } from "../_shared/document-access-load.ts";
 import { fileEntry, logDocumentEvent } from "../_shared/document-events-log.ts";
 import { writeAudit } from "../_shared/audit.ts";
+import { placeSight, shownDetail, type PlaceSight } from "../_shared/place-refs.ts";
 import { ENTITY, isRegister, readRegisterRow, REGISTER, type Row } from "../_shared/document-actions.ts";
 import { MAX_PAGE, MAX_OFFSET, familyReadable, type Reader } from "./reading.ts";
 import { standingOn } from "./approvals.ts";
@@ -135,13 +136,20 @@ export async function handleHistory(reader: Reader, request: Request, params: UR
   if (error) return internalError(request, error, "document history");
   const rows = (data ?? []) as Row[];
   const names = await buildDisplayNameMap(serviceClient, new Set(rows.map((r) => r.actor).filter((id): id is string => typeof id === "string")));
+  // A place a copy or a move names is named only to a reader who sees it.
+  let sight: PlaceSight;
+  try {
+    sight = await placeSight(serviceClient, { callerId: reader.callerId, all: false }, rows.map((r) => ({ action: String(r.action), detail: typeof r.detail === "string" ? r.detail : null })));
+  } catch (sightError) {
+    return internalError(request, sightError, "document history places");
+  }
   return jsonResponse({
     events: rows.map((r) => ({
       id: r.id,
       action: r.action,
       // Null is the nightly clean-up, which nobody did.
       actorDisplayName: typeof r.actor === "string" ? (names.get(r.actor) ?? "Unknown") : null,
-      detail: r.detail ?? null,
+      detail: shownDetail(String(r.action), typeof r.detail === "string" ? r.detail : null, sight),
       atUtc: r.created_at,
     })),
   }, request);

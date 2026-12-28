@@ -2,7 +2,8 @@
 
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { internalError, jsonResponse } from "../_shared/http.ts";
-import { callerLevel, LEVEL_OWN, type CallerTeams } from "../_shared/permissions.ts";
+import { callerLevel, LEVEL_ALL, LEVEL_OWN, type CallerTeams } from "../_shared/permissions.ts";
+import { removedFileReadable } from "../_shared/document-handlers.ts";
 import { buildDisplayNameMap } from "../_shared/display-names.ts";
 import { selectForIds } from "../_shared/paging.ts";
 import { inspectionRefusal } from "../_shared/document-rules.ts";
@@ -57,6 +58,11 @@ async function accessItem(
       // Its team's admins and global admins keep its locks whatever their role.
       const admin = own?.caller.globalAdmin || own?.caller.adminTeamIds.includes(String(latest.team_id));
       if (own && !admin && latest.file_uploaded_by !== callerId && !pathInReach(latest.path, await loadReach(serviceClient, callerId))) {
+        return jsonResponse({ error: "Document not found." }, request, 404);
+      }
+      // One removed altogether is only for whoever the recycle bin shows it to, as its history and facts are.
+      if (rows.some((r) => r.archived_at) &&
+        !(await removedFileReadable(serviceClient, callerId, own ? LEVEL_OWN : LEVEL_ALL, target.id, rows.flatMap((r) => [r.uploaded_by, r.file_uploaded_by])))) {
         return jsonResponse({ error: "Document not found." }, request, 404);
       }
       const [where, canEdit] = await Promise.all([

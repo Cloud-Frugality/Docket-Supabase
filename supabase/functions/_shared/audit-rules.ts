@@ -328,10 +328,14 @@ export const CSV_HEADER = ["When (UTC)", "Who", "Action", "Kind", "Item", "Team"
 
 /**
  * One cell of the CSV. A spreadsheet runs a cell that starts with =, +, - or @ as a formula (a tab or a
- * return before it too), so those get an apostrophe in front; commas, quotes and line breaks are quoted.
+ * return before it too, spaces before it or not), so those get an apostrophe in front; commas, quotes and line
+ * breaks are quoted. Excel splits a CSV on the PC's list separator, a semicolon wherever the decimal mark is a
+ * comma, and there a quote that doesn't start the cell holds nothing together: so every part of a value after a
+ * semicolon, comma, tab or line break that starts like a formula gets its apostrophe too.
  */
 export function csvCell(value: string): string {
-  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  const parts = value.replace(/([;,\t\r\n])([ "]*)(?=[=+\-@\t\r])/g, "$1$2'");
+  const safe = /^ *[=+\-@\t\r]/.test(parts) ? `'${parts}` : parts;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 

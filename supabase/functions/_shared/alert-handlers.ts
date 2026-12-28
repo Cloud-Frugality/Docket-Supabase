@@ -7,7 +7,7 @@ import { isUuid } from "./validation.ts";
 import { buildDisplayNameMap } from "./display-names.ts";
 import { selectForIds } from "./paging.ts";
 import { folderPaths, placeFor, placesFor, type Place } from "./document-access-load.ts";
-import { ALERT_PLACES, alertRefusal, parseAlertInput } from "./alerts.ts";
+import { ALERT_PLACES, alertRefusal, parseAlertInput, rosterTeams } from "./alerts.ts";
 
 type Row = Record<string, unknown>;
 
@@ -69,14 +69,15 @@ async function describe(serviceClient: ServiceClient, alerts: Row[]) {
 }
 
 /**
- * Who is in each team and group the caller could alert here, by name, A to Z: every active team, the groups offered
- * and any already alerted. Only for whoever manages the place, so they can see who an alert would reach.
+ * Who is in each team and group the caller could alert here, by name, A to Z: the active teams whose roster they
+ * may read (their own, or every one for a global admin), the groups offered and any already alerted. Only for
+ * whoever manages the place, so they can see who an alert would reach.
  */
-async function membersOf(serviceClient: ServiceClient, groupIds: string[], shown: Row[]): Promise<Record<string, string[]>> {
+async function membersOf(serviceClient: ServiceClient, caller: CallerTeams, groupIds: string[], shown: Row[]): Promise<Record<string, string[]>> {
   const { data: teamRows, error: teamError } = await serviceClient.from("teams").select("id").eq("is_active", true);
   if (teamError) throw teamError;
   const alerted = (kind: string) => shown.filter((a) => a.recipient_kind === kind).map((a) => String(a.recipient_id));
-  const teamIds = [...new Set([...((teamRows ?? []) as Row[]).map((t) => String(t.id)), ...alerted("team")])];
+  const teamIds = rosterTeams([...new Set([...((teamRows ?? []) as Row[]).map((t) => String(t.id)), ...alerted("team")])], caller);
   const groups = [...new Set([...groupIds, ...alerted("group")])];
   const [teamMembers, groupMembers] = await Promise.all([
     selectForIds(teamIds, (chunk) => serviceClient.from("team_members").select("team_id, user_id").in("team_id", chunk).order("team_id").order("user_id")),
@@ -145,7 +146,7 @@ export async function handleAlerts(serviceClient: ServiceClient, callerId: strin
       }),
       // A team's own group says which team, so the app can open it there.
       groups: offered.map((g) => ({ id: g.id, name: g.name, teamId: g.team_id ?? null })),
-      members: canManage ? await membersOf(serviceClient, offered.map((g) => String(g.id)), shown) : {},
+      members: canManage ? await membersOf(serviceClient, caller, offered.map((g) => String(g.id)), shown) : {},
     }, request);
   } catch (error) {
     return internalError(request, error, "read alerts");

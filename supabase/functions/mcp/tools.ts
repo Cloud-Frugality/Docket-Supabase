@@ -20,9 +20,9 @@ import type { CategoryField } from "../_shared/document-fields.ts";
 import type { AssistantAbility } from "../_shared/assistants.ts";
 import { uploadKindOf } from "../_shared/upload-rules.ts";
 import { clientDocumentConfig, engagementDocumentConfig, type RecordContext } from "../_shared/record-documents.ts";
-import { endingOf, fileText, type FileText } from "../_shared/file-text.ts";
+import { endingOf, fileText, type FileText, MAX_UNPACKED, pdfRefusal } from "../_shared/file-text.ts";
 import {
-  answersByKey, auditEntry, boardPeopleListed, cardLink, cardsMatching, changesSomething, fileLink, imageType, matchPeople, MAX_IMAGE_BYTES, parseToolArgs, pickAllByName,
+  answersByKey, auditEntry, boardPeopleListed, readableEmails, cardLink, cardsMatching, changesSomething, fileLink, imageType, matchPeople, MAX_IMAGE_BYTES, parseToolArgs, pickAllByName,
   pickByName, requiredAnswersRefusal, requiredFieldsRefusal, stagesAfter, textPart, toBase64, uploadBytes, type AuditLineIn, type Person, type Stage,
   type ToolArgs,
   asContent,
@@ -287,15 +287,39 @@ async function getFile(ctx: ToolContext, args: ToolArgs): Promise<ToolResult> {
 
 const READABLE = ["txt", "csv", "md", "json", "xml", "drawio", "docx", "xlsx", "pptx", "odt", "ods", "odp", "eml", "pdf"];
 
-/** A PDF's words, through unpdf (pdf.js built to run without a browser). Loaded only when a PDF is read. */
+/**
+ * A PDF's words, through unpdf (pdf.js built to run without a browser). Loaded only when a PDF is read. Looked
+ * over first (`pdfRefusal`), as pdf.js would unpack any stream whole, and read a page at a time up to a limit.
+ */
 async function pdfText(bytes: Uint8Array): Promise<FileText> {
+  const refused = await pdfRefusal(bytes);
+  if (refused) return { ok: false, error: refused };
+  let pdf: { destroy(): Promise<void> } | undefined;
   try {
-    const { extractText, getDocumentProxy } = await import("npm:unpdf@3.1.0");
-    const { text } = await extractText(await getDocumentProxy(bytes), { mergePages: true });
-    return { ok: true, text: String(text ?? "").trim() };
+    const { getDocumentProxy } = await import("npm:unpdf@3.1.0");
+    const document = await getDocumentProxy(bytes);
+    pdf = document;
+    const pages: string[] = [];
+    let length = 0;
+    for (let number = 1; number <= document.numPages; number++) {
+      const page = await document.getPage(number);
+      const { items } = await page.getTextContent();
+      const words = (items as { str?: string; hasEOL?: boolean }[])
+        .filter((item) => item.str !== undefined)
+        .map((item) => `${item.str}${item.hasEOL ? "\n" : ""}`)
+        .join("");
+      page.cleanup();
+      length += words.length + 1;
+      if (length > MAX_UNPACKED) return { ok: false, error: "This PDF holds more text than can be read here. Open it in Docket instead." };
+      pages.push(words);
+    }
+    // As unpdf's own mergePages gave it.
+    return { ok: true, text: pages.join("\n").replace(/\s+/g, " ").trim() };
   } catch (error) {
     console.error("pdf text:", error instanceof Error ? error.message : error);
     return { ok: false, error: "This PDF could not be read." };
+  } finally {
+    await pdf?.destroy().catch(() => {});
   }
 }
 
@@ -875,16 +899,36 @@ async function listBoards(ctx: ToolContext, args: ToolArgs): Promise<ToolResult>
   return json(boards.map((b) => ({ boardId: b.id, code: b.code, name: b.name, teamId: b.teamId, cards: b.cardCount, canEdit: b.canEdit, canManage: b.canManage })));
 }
 
-/** People's emails, by id. Read for people already known to be on the board or the card. */
-async function withEmails(ctx: ToolContext, people: { id: string; name: string }[]): Promise<Person[]> {
-  if (people.length === 0) return [];
-  const { data, error } = await ctx.serviceClient.from("profiles").select("id, email").in("id", people.map((p) => p.id));
-  if (error) throw error;
-  const emails = new Map(((data ?? []) as Row[]).map((p) => [String(p.id), String(p.email ?? "")]));
-  return people.map((p) => ({ ...p, email: emails.get(p.id) ?? "" }));
+/**
+ * Whose emails the caller may read among these ids: everyone's for a global admin, else those who share a team
+ * with them (and their own), as the Users and Teams page shows them.
+ */
+async function emailsShown(ctx: ToolContext, ids: readonly string[]): Promise<ReadonlySet<string> | "all"> {
+  const teams = await callerTeams(ctx.serviceClient, ctx.callerId);
+  if (teams.globalAdmin) return "all";
+  const shown = new Set<string>([ctx.callerId]);
+  if (teams.teamIds.length && ids.length) {
+    const { data, error } = await ctx.serviceClient.from("team_members").select("user_id").in("team_id", teams.teamIds).in("user_id", [...ids]);
+    if (error) throw error;
+    for (const m of (data ?? []) as Row[]) shown.add(String(m.user_id));
+  }
+  return shown;
 }
 
-/** Everyone who can see a board, with their emails: who a card or a checklist item can be given to. */
+/**
+ * People with their emails, by id, for naming them by email: only the emails the caller may read, the rest left
+ * empty, so a guessed address of someone they can't see is never confirmed (it is just not one of them).
+ */
+async function withEmails(ctx: ToolContext, people: { id: string; name: string }[]): Promise<Person[]> {
+  if (people.length === 0) return [];
+  const ids = people.map((p) => p.id);
+  const { data, error } = await ctx.serviceClient.from("profiles").select("id, email").in("id", ids);
+  if (error) throw error;
+  const emails = new Map(((data ?? []) as Row[]).map((p) => [String(p.id), String(p.email ?? "")]));
+  return readableEmails(people.map((p) => ({ ...p, email: emails.get(p.id) ?? "" })), await emailsShown(ctx, ids));
+}
+
+/** Everyone who can see a board, with the emails the caller may read: who a card or a checklist item can be given to. */
 async function seers(ctx: ToolContext, board: Board): Promise<Person[]> {
   const seeing = await boardPeople(ctx.serviceClient, board);
   return withEmails(ctx, [...seeing].map(([id, name]) => ({ id, name })));
@@ -902,18 +946,9 @@ async function listBoardPeople(ctx: ToolContext, args: ToolArgs): Promise<ToolRe
   // As the app's own list: someone who only reads the board has nobody to name.
   const board = await boardFor(ctx, args.boardId, "comment");
   if (isResult(board)) return board;
+  // Emails only of people who share a team with the caller (withEmails leaves the others empty).
   const people = await seers(ctx, board);
-  const teams = await callerTeams(ctx.serviceClient, ctx.callerId);
-  if (teams.globalAdmin) return json(boardPeopleListed(people, "all"));
-  // Emails only of people who share a team with the caller, as the Users and Teams page shows them.
-  const shared = new Set<string>();
-  if (teams.teamIds.length && people.length) {
-    const { data, error } = await ctx.serviceClient.from("team_members").select("user_id")
-      .in("team_id", teams.teamIds).in("user_id", people.map((p) => p.id));
-    if (error) throw error;
-    for (const m of (data ?? []) as Row[]) shared.add(String(m.user_id));
-  }
-  return json(boardPeopleListed(people, shared));
+  return json(boardPeopleListed(people, new Set(people.filter((p) => p.email).map((p) => p.id))));
 }
 
 /** A board's stages and labels in order, by name. */

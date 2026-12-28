@@ -27,7 +27,8 @@ Deno.serve((request) =>
   const ctx: RecordContext = {
     serviceClient,
     callerId,
-    teams: await callerTeams(serviceClient, callerId),
+    // Fresh for a change, so rights just taken away can't still change or delete a client.
+    teams: await callerTeams(serviceClient, callerId, request.method !== "GET"),
   };
 
   // GET

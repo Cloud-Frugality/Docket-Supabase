@@ -56,7 +56,7 @@ const MUTATIONS: Record<string, (ctx: MutationContext) => Promise<Response>> = {
 
 Deno.serve((request) =>
   withAuthorizedCaller(request, async ({ request, serviceClient, callerId }) => {
-    // A change is checked against the roles as they are now, not as kept for the last 30 seconds.
+    // A change is checked against the roles as they are now, not as this instance last kept them.
     if (request.method !== "GET") forgetCallerContexts();
     // Reading is the floor for everything here, a decision included.
     const perm = await requirePermission(serviceClient, callerId, ENTITY, "read");

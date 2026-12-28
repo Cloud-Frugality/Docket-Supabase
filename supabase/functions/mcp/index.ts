@@ -6,8 +6,8 @@ import { writeAudit } from "../_shared/audit.ts";
 import { assistantSettings, myAssistants } from "../_shared/assistant-store.ts";
 import { allowedFor, offMessage, serviceOf, type AssistantService } from "../_shared/assistant-services.ts";
 import { connectionExpired, isAssistantToken, mcpAddresses, withinApprovalWindow } from "../_shared/assistants.ts";
-import { answer, requestId, RPC, rpcError, versionHeaderOk } from "../_shared/mcp-protocol.ts";
-import { assistantInstructions, toolsFor } from "../_shared/mcp-tools.ts";
+import { answer, boundedBody, requestId, RPC, rpcError, versionHeaderOk } from "../_shared/mcp-protocol.ts";
+import { assistantInstructions, MAX_REQUEST_BYTES, toolsFor } from "../_shared/mcp-tools.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { runTool, type ToolContext } from "./tools.ts";
 
@@ -144,9 +144,14 @@ Deno.serve(async (request) => {
     if (caller instanceof Response) return caller;
     if (!versionHeaderOk(request.headers.get("mcp-protocol-version"))) return json(request, rpcError(null, RPC.invalidRequest, "Unsupported protocol version."), 400);
 
+    const text = await boundedBody(request, MAX_REQUEST_BYTES);
+    if (text === null) {
+      const most = Math.floor(MAX_REQUEST_BYTES / 1024 / 1024);
+      return json(request, rpcError(null, RPC.invalidRequest, `This request is too large. Send at most ${most} MB at once, one file in each request.`), 413);
+    }
     let body: unknown;
     try {
-      body = await request.json();
+      body = JSON.parse(text);
     } catch {
       return json(request, rpcError(null, RPC.parseError, "Parse error."), 400);
     }

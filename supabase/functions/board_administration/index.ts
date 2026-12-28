@@ -18,7 +18,9 @@ Deno.serve((request) =>
     let on: boolean;
     let caller: BoardCaller;
     try {
-      [on, caller] = await Promise.all([boardsEnabled(serviceClient), callerOf(serviceClient, callerId)]);
+      // A change reads the caller's teams fresh: a manager can rewrite a board's access list, and someone
+      // just demoted mustn't turn the kept copy into a lasting place on it.
+      [on, caller] = await Promise.all([boardsEnabled(serviceClient), callerOf(serviceClient, callerId, request.method !== "GET")]);
     } catch (error) {
       return internalError(request, error, "read caller");
     }

@@ -161,14 +161,21 @@ function xmlWords(xml: string, paragraph: string): string {
 /** The words in a string's `<t>` runs, joined. */
 const runs = (xml: string) => xmlUnescape([...upTo(xml, "</t>").matchAll(/<t\b[^<>]*>([\s\S]*?)<\/t>/g)].map((m) => m[1]).join(""));
 
-/** A spreadsheet's sheets as lines of cells, a tab between each. */
-async function sheetsText(bytes: Uint8Array, entries: ZipEntry[], budget: Budget): Promise<string> {
+// The most text a spreadsheet's read may come to. Unpacking is capped above, but a shared string is copied into
+// every cell that names it, so a small file of one long string named in many cells would make far more.
+export const MAX_SHEET_TEXT = MAX_UNPACKED;
+const SHEET_TOO_LONG = "This spreadsheet holds more text than can be read here. Open it in Docket instead.";
+
+/** A spreadsheet's sheets as lines of cells, a tab between each; null when they come to more than MAX_SHEET_TEXT. */
+async function sheetsText(bytes: Uint8Array, entries: ZipEntry[], budget: Budget): Promise<string | null> {
   const shared: string[] = [];
   const sharedXml = (await zipText(bytes, entries, "xl/sharedStrings.xml", budget)) ?? "";
   for (const si of upTo(sharedXml, "</si>").matchAll(/<si>[\s\S]*?<\/si>/g)) shared.push(runs(si[0]));
   const workbook = (await zipText(bytes, entries, "xl/workbook.xml", budget)) ?? "";
   const names = [...workbook.matchAll(/<sheet\b[^<>]*\bname="([^"]*)"/g)].map((m) => xmlUnescape(m[1]));
   const out: string[] = [];
+  // Counted before each cell is kept, so the text is never built past the limit.
+  let room = MAX_SHEET_TEXT;
   const sheets = numbered(entries, /^xl\/worksheets\/sheet\d+\.xml$/);
   for (const [at, part] of sheets.entries()) {
     if (budget.left === 0) break;
@@ -180,9 +187,10 @@ async function sheetsText(bytes: Uint8Array, entries: ZipEntry[], budget: Budget
       for (const [cell] of upTo(row, "</c>").matchAll(/<c\b[^<>]*?(?:\/>|>[\s\S]*?<\/c>)/g)) {
         const type = /\bt="([^"]*)"/.exec(cell)?.[1];
         const value = /<v>([\s\S]*?)<\/v>/.exec(upTo(cell, "</v>"))?.[1];
-        if (type === "s") cells.push(shared[Number(value)] ?? "");
-        else if (type === "inlineStr") cells.push(runs(cell));
-        else cells.push(value === undefined ? "" : xmlUnescape(value));
+        const words = type === "s" ? (shared[Number(value)] ?? "") : type === "inlineStr" ? runs(cell) : value === undefined ? "" : xmlUnescape(value);
+        room -= words.length + 1;
+        if (room < 0) return null;
+        cells.push(words);
       }
       while (cells.length && cells[cells.length - 1] === "") cells.pop();
       if (cells.length) rows.push(cells.join("\t"));
@@ -200,7 +208,10 @@ async function officeText(bytes: Uint8Array, ending: string): Promise<FileText> 
     const xml = await zipText(bytes, entries, "word/document.xml", budget);
     return xml === null ? no(UNREADABLE) : { ok: true, text: xmlWords(xml, "w:p") };
   }
-  if (ending === "xlsx") return { ok: true, text: await sheetsText(bytes, entries, budget) };
+  if (ending === "xlsx") {
+    const text = await sheetsText(bytes, entries, budget);
+    return text === null ? no(SHEET_TOO_LONG) : { ok: true, text };
+  }
   if (ending === "pptx") {
     const slides: string[] = [];
     for (const [at, part] of numbered(entries, /^ppt\/slides\/slide\d+\.xml$/).entries()) {
@@ -339,6 +350,132 @@ export async function drawioText(xml: string): Promise<string> {
   }
   parts.push(xml.slice(last));
   return parts.join("");
+}
+
+// ---------------------------------------------------------------- PDF
+
+// pdf.js has no limit on what a stream unpacks to, so a PDF is looked over before it is handed to it: a small
+// stream that unpacks to gigabytes would fill the memory, and nothing can stop pdf.js once it has started.
+// Deflate is the packing pdf.js unpacks for text, so each stream is unpacked here as far as the limits go and
+// counted; the other packings it knows (LZW, run length, ASCII85 and hex) can't be told from their bytes, so a
+// PDF that names one is refused, as is an encrypted one, whose streams can't be read here at all.
+
+/** The most one of a PDF's streams may unpack to. */
+export const MAX_PDF_STREAM = 32 * 1024 * 1024;
+/** The most a PDF's streams may unpack to together. */
+export const MAX_PDF_UNPACKED = 256 * 1024 * 1024;
+export const PDF_TOO_BIG = "This PDF unpacks to more than can be read here. Open it in Docket instead.";
+export const PDF_LOCKED = "This PDF is encrypted, so it can't be read here. Open it in Docket instead.";
+export const PDF_PACKED = "This PDF is packed in a way that can't be read here. Open it in Docket instead.";
+
+const NAME_END = String.raw`(?![^\s/<>\[\]()%{}])`;
+const ENCRYPTED = new RegExp(String.raw`/Encrypt${NAME_END}`);
+const PACKINGS = new RegExp(String.raw`/(?:LZWDecode|RunLengthDecode|ASCII85Decode|ASCIIHexDecode|Crypt)${NAME_END}`);
+// The short names only where a name can follow, so three letters in packed bytes are not taken for one.
+const SHORT_PACKINGS = new RegExp(String.raw`(?:[\s\[\]>)}]|obj|/[^\s/<>\[\]()%{}]+)/(?:LZW|RL|A85|AHx)${NAME_END}`);
+
+/** Why some of a PDF's text stops it being read, or null. `#41` in a name stands for `A`, so those are read first. */
+function refusedName(text: string): string | null {
+  const names = text.includes("#") ? text.replace(/#([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))) : text;
+  if (ENCRYPTED.test(names)) return PDF_LOCKED;
+  return PACKINGS.test(names) || SHORT_PACKINGS.test(names) ? PDF_PACKED : null;
+}
+
+/** Whether bytes start as pdf.js takes deflate to start (it doesn't look at the window size, as zlib does). */
+const deflateStart = (b: Uint8Array) => b.length >= 2 && (b[0] & 0x0f) === 8 && ((b[0] << 8) | b[1]) % 31 === 0 && (b[1] & 0x20) === 0;
+
+interface PdfBudget {
+  /** Bytes still to be unpacked, all streams together. */
+  left: number;
+  /** Packed bytes still to be read: a crafted file can't make the same bytes be read over and over. */
+  reads: number;
+}
+
+/** Bytes in pieces as a stream, without copying. The file's own bytes are counted, as streams can overlap. */
+function pieces(bytes: Uint8Array, budget: PdfBudget, counted: boolean): ReadableStream<BufferSource> {
+  let at = 0;
+  return new ReadableStream<BufferSource>({
+    pull(controller) {
+      if (at >= bytes.length || (counted && budget.reads <= 0)) return controller.close();
+      const piece = bytes.subarray(at, at + 64 * 1024);
+      at += piece.length;
+      if (counted) budget.reads -= piece.length;
+      controller.enqueue(piece as Uint8Array<ArrayBuffer>);
+    },
+  });
+}
+
+/** What some packed bytes unpack to, up to `cap`: null past it; `clean` when they were one whole zlib stream. */
+async function unpack(source: ReadableStream<BufferSource>, format: "deflate" | "deflate-raw", cap: number): Promise<{ out: Uint8Array | null; clean: boolean }> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let clean = true;
+  const reader = source.pipeThrough(new DecompressionStream(format)).getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > cap) {
+        await reader.cancel().catch(() => {});
+        return { out: null, clean: false };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    // Bytes after the end, or bytes that aren't deflate: what came out before still counts.
+    clean = false;
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return { out, clean };
+}
+
+/**
+ * Counts what a stream's bytes unpack to, as pdf.js would unpack them, and looks in what comes out (an object
+ * stream holds names too). Packed twice is unpacked again. `region` is its bytes up to "endstream". Why it is
+ * refused, or null.
+ */
+async function countStream(bytes: Uint8Array, region: Uint8Array, budget: PdfBudget, depth = 0): Promise<string | null> {
+  if (!deflateStart(bytes)) return null;
+  const counted = depth === 0;
+  const cap = Math.min(MAX_PDF_STREAM, budget.left);
+  // Up to "endstream" when that is one whole zlib stream; else on until the unpacking stops, as pdf.js goes by
+  // the length the stream says it has, which a crafted file can set past an "endstream" inside the packed bytes.
+  let found = await unpack(pieces(region, budget, counted), "deflate", cap);
+  if (found.out !== null && !found.clean) found = await unpack(pieces(bytes.subarray(2), budget, counted), "deflate-raw", cap);
+  if (budget.reads <= 0) return PDF_PACKED;
+  if (found.out === null) return PDF_TOO_BIG;
+  budget.left -= found.out.length;
+  const why = refusedName(new TextDecoder("latin1").decode(found.out));
+  if (why) return why;
+  return depth < 3 ? countStream(found.out, found.out, budget, depth + 1) : null;
+}
+
+/** Why a PDF can't be handed to pdf.js, or null when it can. */
+export async function pdfRefusal(bytes: Uint8Array): Promise<string | null> {
+  const raw = new TextDecoder("latin1").decode(bytes);
+  const why = refusedName(raw);
+  if (why) return why;
+  const budget: PdfBudget = { left: MAX_PDF_UNPACKED, reads: bytes.length * 4 + 4 * 1024 * 1024 };
+  // Every stream, even one that seems to sit inside another's bytes: pdf.js finds objects by where the file says.
+  let end = 0;
+  // pdf.js starts a stream's bytes on the line after "stream", whatever else that line holds.
+  for (const match of raw.matchAll(/(?<![A-Za-z])stream[^\r\n]*(?:\r\n|\n|\r)/g)) {
+    const start = (match.index ?? 0) + match[0].length;
+    if (!deflateStart(bytes.subarray(start, start + 2))) continue;
+    // Looked for again only once passed, so many streams and no "endstream" can't take long.
+    if (end >= 0 && end < start) end = raw.indexOf("endstream", start);
+    let stop = end < 0 ? bytes.length : end;
+    while (stop > start && (bytes[stop - 1] === 0x0a || bytes[stop - 1] === 0x0d)) stop--;
+    const refused = await countStream(bytes.subarray(start), bytes.subarray(start, stop), budget);
+    if (refused) return refused;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- the file

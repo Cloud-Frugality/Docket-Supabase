@@ -1,5 +1,6 @@
 import { internalError, jsonResponse } from "../_shared/http.ts";
 import { isUuid } from "../_shared/validation.ts";
+import { callerTeams } from "../_shared/permissions.ts";
 import { audited } from "../_shared/audit-guard.ts";
 import { csvOf, MAX_EXPORT_ROWS, searchText } from "../_shared/audit-rules.ts";
 import { checkedSearch, readRows, toLines, type AuditContext, type Row } from "./context.ts";
@@ -30,7 +31,7 @@ export const exportLog = async (ctx: AuditContext): Promise<Response> => {
     }
     const truncated = rows.length > MAX_EXPORT_ROWS;
     const kept = rows.slice(0, MAX_EXPORT_ROWS);
-    const csv = csvOf(await toLines(serviceClient, kept));
+    const csv = csvOf(await toLines(serviceClient, kept, { callerId: ctx.callerId, all: ctx.reader.auditor }));
     const entry = {
       actor: callerId,
       action: "audit_exported" as const,
@@ -54,7 +55,10 @@ export const exportLog = async (ctx: AuditContext): Promise<Response> => {
  * change, or neither is.
  */
 export const setAuditors = async (ctx: AuditContext): Promise<Response> => {
-  const { request, serviceClient, callerId, payload, teams } = ctx;
+  const { request, serviceClient, callerId, payload } = ctx;
+  // Asked fresh, never from the kept copy: an auditor reads the whole log for good, so someone just
+  // demoted mustn't make themselves one in the seconds the copy lasts.
+  const teams = await callerTeams(serviceClient, callerId, true);
   if (!teams.globalAdmin) return jsonResponse({ error: "Only a global admin can choose the auditors." }, request, 403);
   if (!Array.isArray(payload.personIds) || !payload.personIds.every(isUuid)) {
     return jsonResponse({ error: "personIds must be a list of people." }, request, 400);

@@ -41,8 +41,8 @@ export async function groupsOf(serviceClient: ServiceClient, callerId: string): 
 }
 
 /** The caller as the boards' rules need them: their teams, the ones they are an admin of, and their groups. Throws on a read error. */
-export async function callerOf(serviceClient: ServiceClient, callerId: string): Promise<BoardCaller> {
-  const [teams, groupIds] = await Promise.all([callerTeams(serviceClient, callerId), groupsOf(serviceClient, callerId)]);
+export async function callerOf(serviceClient: ServiceClient, callerId: string, fresh = false): Promise<BoardCaller> {
+  const [teams, groupIds] = await Promise.all([callerTeams(serviceClient, callerId, fresh), groupsOf(serviceClient, callerId)]);
   return { callerId, globalAdmin: teams.globalAdmin, teamIds: teams.teamIds, adminTeamIds: teams.adminTeamIds, groupIds };
 }
 
