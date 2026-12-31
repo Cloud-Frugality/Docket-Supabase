@@ -2,6 +2,7 @@
 
 import type { ServiceClient } from "../_shared/service-client.ts";
 import { internalError, jsonResponse } from "../_shared/http.ts";
+import { countDownload } from "../_shared/storage-use.ts";
 import { MAX_CHANGE_LINES, parseSince, summariseChanges } from "../_shared/sync-changes.ts";
 import { callerLevel, LEVEL_ALL, LEVEL_OWN, type CallerTeams } from "../_shared/permissions.ts";
 import { isUuid } from "../_shared/validation.ts";
@@ -93,6 +94,7 @@ export async function handleUrl(reader: Reader, request: Request, params: URLSea
     return internalError(request, signError, "sign document");
   }
   const purpose = params.get("purpose");
+  await countDownload(serviceClient, purpose, row.size_bytes);
   if (purpose === "preview") await writeAudit(serviceClient, fileEntry(row, "viewed", callerId));
   // Read by an assistant for the person: looked at, as a preview is, and said so.
   else if (purpose === "assistant") await writeAudit(serviceClient, fileEntry(row, "viewed", callerId, "Read by an assistant."));

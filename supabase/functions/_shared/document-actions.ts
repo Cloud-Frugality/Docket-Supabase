@@ -5,6 +5,7 @@
 // go through the same checks.
 import type { ServiceClient } from "./service-client.ts";
 import { internalError, jsonResponse } from "./http.ts";
+import { storageRefusal } from "./storage-use.ts";
 import { callerLevel, LEVEL_ALL, LEVEL_OWN, requirePermission, type CallerTeams } from "./permissions.ts";
 import { isUuid } from "./validation.ts";
 import { buildDisplayNameMap } from "./display-names.ts";
@@ -597,6 +598,9 @@ export async function handleCopyDocument(ctx: MutationContext): Promise<Response
     return internalError(request, nameError, "check document name");
   }
 
+  // A copy is stored again in full, so it needs room as an upload does.
+  const full = await storageRefusal(serviceClient, Number(source.size_bytes ?? 0));
+  if (full) return jsonResponse(full, request, 409);
   const { data: stored, error: storedError } = await serviceClient.from(file.table).select("storage_path").eq("id", source.id).maybeSingle();
   if (storedError || !stored) return internalError(request, storedError, "read document path");
   const path = documentStoragePath(toId, crypto.randomUUID(), String(source.file_name));

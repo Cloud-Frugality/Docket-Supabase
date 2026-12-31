@@ -1,13 +1,12 @@
 import { jsonResponse, readPayload } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
-import { BULK_ACTIONS, DOWNLOADS_AN_HOUR, RATE_LIMIT_RESPONSE, takeBulkToken, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
-import { downloadCeilingReached } from "../_shared/admin-events.ts";
+import { BULK_ACTIONS, RATE_LIMIT_RESPONSE, takeBulkToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { isUuid } from "../_shared/validation.ts";
 import { callerTeams, LEVEL_OWN, requirePermission } from "../_shared/permissions.ts";
 import { teamParam } from "../_shared/document-access-load.ts";
 import { clientDocumentConfig, clientRefusal, type RecordContext } from "../_shared/record-documents.ts";
 import { listEntities } from "../_shared/legal-entities.ts";
-import { handleDocumentUrl, handleListDocuments } from "../_shared/document-handlers.ts";
+import { handleListDocuments } from "../_shared/document-handlers.ts";
 import { handleGetSnapshot, handleArchivedClients, MUTATIONS } from "./actions.ts";
 
 Deno.serve((request) =>
@@ -41,12 +40,6 @@ Deno.serve((request) =>
     const action = (url.searchParams.get("action") ?? "").trim().toLowerCase();
     if (action === "documents") {
       return handleListDocuments(ctx, clientDocumentConfig(ctx), request, url.searchParams.get("clientId") ?? "");
-    }
-    if (action === "document_url") {
-      if (!(await takeDownloadToken(serviceClient, callerId, downloadCeilingReached(serviceClient, callerId, DOWNLOADS_AN_HOUR)))) {
-        return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
-      }
-      return handleDocumentUrl(ctx, clientDocumentConfig(ctx), request, url.searchParams.get("documentId") ?? "", url.searchParams.get("purpose") === "preview");
     }
     // One client's legal entities; at Own, a client the caller created.
     if (action === "entities") {

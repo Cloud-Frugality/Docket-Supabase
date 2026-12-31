@@ -491,9 +491,21 @@ export async function pdfRefusal(bytes: Uint8Array): Promise<string | null> {
   const budget: PdfBudget = { left: MAX_PDF_UNPACKED, reads: bytes.length * 4 + 4 * 1024 * 1024 };
   // Every stream, even one that seems to sit inside another's bytes: pdf.js finds objects by where the file says.
   let end = 0;
-  // pdf.js starts a stream's bytes on the line after "stream", whatever else that line holds.
-  for (const match of raw.matchAll(/(?<![A-Za-z])stream[^\r\n]*(?:\r\n|\n|\r)/g)) {
-    const start = (match.index ?? 0) + match[0].length;
+  // pdf.js starts a stream's bytes on the line after "stream", whatever else that line holds. Found by searching
+  // forward, never with a pattern: "stream" then anything up to a line break, as a regex, went back over the rest
+  // of the file for each "stream" on a last line with no break, and a 1 MB line of them held the function for good.
+  // The next line breaks are kept once found, so a file with no "\r" in it isn't searched to its end each time.
+  let newline = -1, ret = -1;
+  for (let at = raw.indexOf("stream"); at >= 0; at = raw.indexOf("stream", at + 1)) {
+    if (at > 0 && /[A-Za-z]/.test(raw[at - 1])) continue;
+    if (newline < at) newline = raw.indexOf("\n", at + 6) >>> 0;
+    if (ret < at) ret = raw.indexOf("\r", at + 6) >>> 0;
+    const lineEnd = Math.min(newline, ret);
+    // No line break after it, nor after any "stream" further on.
+    if (lineEnd >= raw.length) break;
+    const start = lineEnd + (raw[lineEnd] === "\r" && raw[lineEnd + 1] === "\n" ? 2 : 1);
+    // The rest of the line is the stream's own, as it was for the pattern.
+    at = start - 1;
     if (!deflateStart(bytes.subarray(start, start + 2))) continue;
     // Looked for again only once passed, so many streams and no "endstream" can't take long.
     if (end >= 0 && end < start) end = raw.indexOf("endstream", start);

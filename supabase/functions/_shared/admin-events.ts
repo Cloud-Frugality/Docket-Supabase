@@ -33,6 +33,8 @@ export const ADMIN_EVENTS = [
   "approval_rule_removed",
   "organisation_updated",
   "upload_checks_saved",
+  // Extra storage turned on or off, or its most changed: agreeing to pay for it.
+  "extra_storage_saved",
   // The lists global admins keep: target_kind says which one.
   "setting_saved",
   "setting_deleted",

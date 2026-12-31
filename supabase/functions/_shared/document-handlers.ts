@@ -17,7 +17,6 @@ import { buildDisplayNameMap } from "./display-names.ts";
 import { callerLevel, callerTeams, LEVEL_ALL, LEVEL_OWN, requirePermission } from "./permissions.ts";
 import {
   fileNameClash,
-  inspectionRefusal,
   legacyMetadata,
   MAX_BULK_FILES,
   parseDocumentMetadata,
@@ -36,8 +35,8 @@ import { fileCanEdit, placeFor, placeHold, registerFor } from "./document-access
 import { VIEW_ONLY } from "./document-access.ts";
 import { selectAllRows } from "./paging.ts";
 import { fileEntry, logDocumentEvent } from "./document-events-log.ts";
-import { writeAudit } from "./audit.ts";
 import { audited } from "./audit-guard.ts";
+import { countDownload, storageRefusal } from "./storage-use.ts";
 import { checkOutRefusal, liveCheckout, type Checkout } from "./document-checkout.ts";
 import { queueJob } from "./job-store.ts";
 
@@ -349,66 +348,6 @@ export async function handleListDocuments(
   );
 }
 
-/** GET ?documentId= a signed URL rather than the bytes. It expires in a
- *  minute so it can't be shared onward. With `preview` the file is being
- *  looked at in the app, not opened: the audit log notes `viewed`. */
-export async function handleDocumentUrl(
-  ctx: DocumentHandlerContext,
-  cfg: DocumentEntityConfig,
-  request: Request,
-  documentIdRaw: string,
-  preview = false,
-): Promise<Response> {
-  const documentId = documentIdRaw.trim();
-  if (!isUuid(documentId)) {
-    return jsonResponse({ error: "Invalid documentId." }, request, 400);
-  }
-  const scope = await documentsReadScope(ctx, cfg);
-  if ("denied" in scope) return jsonResponse({ error: scope.denied.error }, request, scope.denied.status);
-
-  const { doc, error } = await readDocument(ctx, cfg, documentId);
-  if (error) return internalError(request, error, `read ${cfg.entityLabel} document`);
-  if (!doc) return jsonResponse({ error: "Document not found." }, request, 404);
-
-  // Gate on the parent, not the child id, so a guessed documentId can't read
-  // around an Own-level grant.
-  const denied = await cfg.checkAccess(String(doc[cfg.idColumn]), "read");
-  if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
-
-  // At Documents Own, a file outside the caller's uploads and reach reads as not there.
-  if (scope.own) {
-    const { count, error: ownError } = await registerFor(ctx.serviceClient, ctx.callerId, "id", { count: "exact", head: true }, true)
-      .eq("record", cfg.record).eq("id", documentId);
-    if (ownError) return internalError(request, ownError, `read ${cfg.entityLabel} document`);
-    if (!count) return jsonResponse({ error: "Document not found." }, request, 404);
-  }
-
-  if (doc.archived_at && cfg.record !== "feature_request") {
-    try {
-      if (!(await removedFileReadable(ctx.serviceClient, ctx.callerId, scope.own ? LEVEL_OWN : LEVEL_ALL, doc.family_id, [doc.uploaded_by]))) {
-        return jsonResponse({ error: "Document not found." }, request, 404);
-      }
-    } catch (removedError) {
-      return internalError(request, removedError, "read document state");
-    }
-  }
-
-  const unchecked = inspectionRefusal(doc.inspection, doc.inspection_note);
-  if (unchecked) return jsonResponse({ error: unchecked }, request, 409);
-
-  const { data: signed, error: signError } = await ctx.serviceClient
-    .storage
-    .from(cfg.bucket)
-    .createSignedUrl(doc.storage_path, 60, { download: doc.file_name });
-
-  if (signError || !signed?.signedUrl) {
-    return internalError(request, signError, `sign ${cfg.entityLabel} document`);
-  }
-  if (preview && cfg.record !== "feature_request") await writeAudit(ctx.serviceClient, fileEntry(historyOf(cfg, doc), "viewed", ctx.callerId));
-  else await logDocumentEvent(ctx.serviceClient, historyOf(cfg, doc), "opened", ctx.callerId);
-  return jsonResponse({ url: signed.signedUrl, fileName: doc.file_name }, request);
-}
-
 /**
  * The kinds of file and the size the organisation allows, and the checks on
  * an upload it has switched off. Read on each upload, so a change takes hold
@@ -443,6 +382,12 @@ export async function handleDocumentUploadUrl(
 
   const denied = await cfg.checkAccess(entityId, "write");
   if (denied) return jsonResponse({ error: denied.error }, request, denied.status);
+
+  // Asked before anything is sent, so a full organisation isn't kept waiting on an upload it can't file.
+  if (cfg.record !== "feature_request") {
+    const full = await storageRefusal(ctx.serviceClient, sizeBytes);
+    if (full) return jsonResponse(full, request, 409);
+  }
 
   const path = documentStoragePath(entityId, crypto.randomUUID(), fileName);
   const held = await grantUploads(ctx, [path]);
@@ -696,6 +641,8 @@ export async function handleRegisterDocument(
   if (!bulk) {
     const { data: stored, error: readError } = await serviceClient.storage.from(cfg.bucket).download(path);
     if (readError || !stored) return internalError(request, readError, `read ${cfg.entityLabel} document`);
+    // Reading it back is a download Supabase bills like any other.
+    await countDownload(serviceClient, "check", stored.size);
     const refusal = await inspectFile(new Uint8Array(await stored.arrayBuffer()), fileName, rules.checksOff);
     if (refusal) {
       await dropUpload(ctx, cfg.bucket, path);
@@ -709,6 +656,15 @@ export async function handleRegisterDocument(
       (object as { metadata?: { size?: unknown; contentLength?: unknown } }).metadata?.contentLength ??
       claimedSize,
   );
+
+  // Asked again with what really arrived, as the size sent for the address is only the caller's word.
+  if (cfg.record !== "feature_request") {
+    const full = await storageRefusal(serviceClient, storedSize);
+    if (full) {
+      await dropUpload(ctx, cfg.bucket, path);
+      return jsonResponse(full, request, 409);
+    }
+  }
 
   // Now the address is used up: whoever takes it files the upload, and nobody files it twice.
   try {
@@ -815,6 +771,9 @@ export async function handleDocumentUploadUrls(
     const invalid = validateDocument({ fileName, contentType, sizeBytes: Number(file.sizeBytes ?? 0) }, rules);
     return { fileName, invalid, path: invalid ? "" : documentStoragePath(entityId, crypto.randomUUID(), fileName) };
   });
+  const adding = files.reduce((sum, file, i) => sum + (planned[i].invalid ? 0 : Math.max(0, Number(file.sizeBytes ?? 0) || 0)), 0);
+  const full = await storageRefusal(ctx.serviceClient, adding);
+  if (full) return jsonResponse(full, request, 409);
   const held = await grantUploads(ctx, planned.filter((p) => !p.invalid).map((p) => p.path));
   if (held) return jsonResponse({ error: held }, request, held === TOO_MANY_UPLOADS ? 409 : 500);
 

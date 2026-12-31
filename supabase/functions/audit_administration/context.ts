@@ -163,7 +163,7 @@ export async function withItems(serviceClient: ServiceClient, lines: readonly Au
     return new Map((data as Row[]).map((r) => [String(r.id), r]));
   };
   const [files, cards, clients, engagements] = await Promise.all([
-    read("file", "files", "id, family_id, client_id, engagement_id, folder_id, archived_at"),
+    read("file", "files", "id, client_id, engagement_id, folder_id, archived_at"),
     read("card", "board_cards", "id, board_id, archived_at, boards(archived_at)"),
     read("client", "clients", "id, archived_at"),
     read("engagement", "engagements", "id, archived_at"),

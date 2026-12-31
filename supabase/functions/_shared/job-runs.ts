@@ -11,6 +11,7 @@ import { clientToDelete, deleteSomeClientFiles, logClientDeleted } from "./clien
 import { inspectFile, parseChecksOff } from "./file-inspection.ts";
 import { logDocumentEvent } from "./document-events-log.ts";
 import { UNCHECKED } from "./bin-sweep.ts";
+import { countDownload } from "./storage-use.ts";
 
 type Row = Record<string, unknown>;
 
@@ -109,6 +110,7 @@ async function inspectOne(serviceClient: ServiceClient, versionId: string, check
   const path = String(version.storage_path);
   const { data: stored, error: readError } = await serviceClient.storage.from(bucket).download(path);
   if (readError || !stored) throw readError ?? new Error(`Could not read ${path}.`);
+  await countDownload(serviceClient, "check", stored.size);
   const reason = await inspectFile(new Uint8Array(await stored.arrayBuffer()), String(version.file_name), checksOff);
 
   const { error: saveError } = await serviceClient

@@ -76,6 +76,8 @@ const MAX_ANSWER = 4000;
 const MAX_ANSWERS = 60;
 
 const FILE_STATUSES = ["draft", "final", "signed"] as const;
+/** The spans Insights offers, as get_insights takes them. */
+const DASHBOARD_DAYS_GIVEN = ["7", "30", "90", "365"] as const;
 const DATE = 'as YYYY-MM-DD, or "none" to clear it';
 const FIELDS_ABOUT = 'Answers to the form\'s fields, by the field\'s name or key: {"Field name": "answer"}. Text as typed; a country as its two-letter code; ' +
   'dates as YYYY-MM-DD, a range as YYYY-MM-DD/YYYY-MM-DD; several choices as "A; B". An empty answer clears it.';
@@ -638,6 +640,36 @@ const TOOLS: readonly Tool[] = [
       offset: { kind: "count", about: "How many to skip, as the last page's nextOffset said.", min: 0, max: MAX_ITEM_ENTRIES },
     },
   },
+  {
+    name: "get_insights",
+    title: "Get Insights",
+    description: "Gives the numbers on Docket's Insights page for everything or one team: what is held (files, storage, kinds, categories, statuses, " +
+      "the largest clients, storage by client, team and uploader, what needs someone), what happened in the span (files added over time, the most " +
+      "active people, what was done, the files opened most, who opened far more than usual) and the boards' cards. It is for whoever may read " +
+      "that scope's audit log: an auditor everything or any team, a team's admins their team. Sizes are in bytes. Give clientId or personId to count " +
+      "only that client's files or that person's actions, as a click on the page does. The last 30 days unless days or from and to are given.",
+    ability: "audit.read",
+    changes: false,
+    fields: {
+      teamId: { kind: "id", about: "Only this team. Leave out for everything (an auditor) or the one team the person runs." },
+      days: { kind: "choice", about: "The last 7, 30, 90 or 365 days.", values: DASHBOARD_DAYS_GIVEN },
+      from: { kind: "text", about: "From this day, as YYYY-MM-DD, with to; at most 366 days.", max: 10 },
+      to: { kind: "text", about: "To this day, as YYYY-MM-DD, that day included.", max: 10 },
+      clientId: { kind: "id", about: "Count only this client's files." },
+      personId: { kind: "id", about: "Count only what this person did." },
+    },
+  },
+  {
+    name: "get_storage_use",
+    title: "Get Storage Use",
+    description: "Gives how much the organisation stores against its allowance, as Docket's Settings, Storage does: the level (ok, nearly, extra, " +
+      "nearly_full, grace, ending, full, or none where Docket gives no allowance), bytes used, the allowance and limit, when a grace period ends, " +
+      "people counted, extra storage, what the total is made of (current files, older versions, Recycle Bin), the last 90 nights and this month's " +
+      "downloads by purpose. Sizes are in bytes. For global administrators only. Storage by client, team and uploader is in get_insights.",
+    ability: "audit.read",
+    changes: false,
+    fields: {},
+  },
 ];
 
 function propertyOf(field: Field, abilities: readonly AssistantAbility[]): Record<string, unknown> {
@@ -784,6 +816,11 @@ function together(name: string, out: ToolArgs): string | null {
       if (out.teamId && out.engagementId) return "Give teamId or engagementId, not both.";
       if ((out.from !== undefined && !isIsoDateString(out.from)) || (out.to !== undefined && !isIsoDateString(out.to))) return "from and to must be dates as YYYY-MM-DD.";
       return out.from !== undefined && out.to !== undefined && String(out.from) > String(out.to) ? "from must not be after to." : null;
+    case "get_insights":
+      if ((out.from === undefined) !== (out.to === undefined)) return "Give from and to together.";
+      if (out.from !== undefined && out.days !== undefined) return "Give days or from and to, not both.";
+      if (out.from !== undefined && (!isIsoDateString(out.from) || !isIsoDateString(out.to))) return "from and to must be dates as YYYY-MM-DD.";
+      return out.from !== undefined && String(out.from) > String(out.to) ? "from must not be after to." : null;
     default:
       return null;
   }
@@ -822,7 +859,8 @@ function parseFields(
       if (typeof flag !== "boolean") return no(`${key} must be true or false.`);
       out[key] = flag;
     } else if (field.kind === "choice") {
-      const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      // A number is taken as its text, so days: 30 is days: "30".
+      const value = typeof raw === "string" || typeof raw === "number" ? String(raw).trim().toLowerCase() : "";
       if (!(field.values ?? []).includes(value)) return no(`${key} must be one of: ${(field.values ?? []).join(", ")}.`);
       out[key] = value;
     } else if (field.kind === "list") {
@@ -1150,7 +1188,7 @@ const CAN: Readonly<Record<AssistantAbility, string>> = {
   "boards.create": "add boards",
   "boards.manage": "set up boards (their name, stages and labels)",
   "people.see": "list people and their teams",
-  "audit.read": "read the audit log, where the person may",
+  "audit.read": "read the audit log, Insights and storage use, where the person may",
 };
 
 /** Said wherever words someone else wrote are handed over. */

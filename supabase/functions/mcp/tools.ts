@@ -41,7 +41,8 @@ import { MUTATIONS as BOARD_MUTATIONS, READS as BOARD_READS } from "../board_adm
 import { isGlobalAdmin, type TeamContext } from "../team_administration/context.ts";
 import { readMembers, readOrganisationAndTeams } from "../team_administration/teams.ts";
 import { loadReader, type AuditContext } from "../audit_administration/context.ts";
-import { readItem, readLog, readPeople, readScopes } from "../audit_administration/reads.ts";
+import { readDashboard, readItem, readLog, readPeople, readScopes } from "../audit_administration/reads.ts";
+import { readStorage } from "../team_administration/storage.ts";
 
 type Row = Record<string, unknown>;
 type Place = "client" | "engagement";
@@ -1564,6 +1565,46 @@ async function getItemHistory(ctx: ToolContext, args: ToolArgs): Promise<ToolRes
   });
 }
 
+const NO_INSIGHTS = "The person can't read Insights. Only an auditor reads them for everything, and a team's admins for their team. " +
+  "A global admin chooses the auditors in Docket.";
+
+async function getInsights(ctx: ToolContext, args: ToolArgs): Promise<ToolResult> {
+  const audit = await auditContext(ctx);
+  const { reader } = audit;
+  if (!reader.auditor && reader.adminTeamIds.length === 0) return errorResult(NO_INSIGHTS);
+  let scope: Record<string, string> | null = null;
+  if (args.teamId) scope = { scope: "team", id: String(args.teamId) };
+  else if (reader.auditor) scope = { scope: "all" };
+  else if (reader.adminTeamIds.length === 1) scope = { scope: "team", id: reader.adminTeamIds[0] };
+  if (!scope) {
+    const scopes = await read(await readScopes(audit), "read which teams the person may read");
+    if (isResult(scopes)) return scopes;
+    const teams = ((scopes.teams ?? []) as Row[]).map((t) => `"${t.name}" (teamId ${t.id})`);
+    return errorResult(`The person reads Insights only for some teams. Give teamId for one of: ${teams.join("; ")}.`);
+  }
+  const params = new URLSearchParams(scope);
+  if (args.days) params.set("days", String(args.days));
+  if (args.from) {
+    params.set("start", String(args.from));
+    params.set("end", String(args.to));
+  }
+  if (args.clientId) params.set("client", String(args.clientId));
+  if (args.personId) params.set("person", String(args.personId));
+  // It walks the log, as a search does, so it takes the same token the page's does.
+  if (!(await takeHeavyReadToken(ctx.serviceClient, ctx.callerId))) return TOO_MANY;
+  // readDashboard writes its own line to the log, naming the app.
+  const body = await read(await readDashboard(audit, params), "read Insights");
+  if (isResult(body)) return body;
+  return json({ note: CONTENT_NOTE, ...body });
+}
+
+async function getStorageUse(ctx: ToolContext): Promise<ToolResult> {
+  const body = await read(await readStorage(await teamContext(ctx)), "read the storage use");
+  if (isResult(body)) return body;
+  await searched(ctx, "Storage use");
+  return json(body);
+}
+
 // ---------------------------------------------------------------- running one
 
 const RUNS: Record<string, (ctx: ToolContext, args: ToolArgs) => Promise<ToolResult>> = {
@@ -1608,6 +1649,8 @@ const RUNS: Record<string, (ctx: ToolContext, args: ToolArgs) => Promise<ToolRes
   list_people: listPeople,
   search_audit_log: searchAuditLog,
   get_item_history: getItemHistory,
+  get_insights: getInsights,
+  get_storage_use: getStorageUse,
 };
 
 /** Runs one tool the caller was offered. Anything unexpected is logged and said plainly, never in detail. */

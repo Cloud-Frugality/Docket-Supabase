@@ -93,7 +93,7 @@ export interface ItemNow {
 
 /**
  * Where a line's item is now, from the row it was found by (null when there is none any more): a file's from
- * `files` (client_id, engagement_id, folder_id, archived_at), a card's from `board_cards` with its board's
+ * `files` (id, client_id, engagement_id, folder_id, archived_at; a file's id is its family), a card's from `board_cards` with its board's
  * archived_at, a client's or engagement's from its own table. Anything else has nowhere to go: null.
  */
 export function itemNow(kind: string, row: Raw | null | undefined): ItemNow | null {
@@ -105,7 +105,7 @@ export function itemNow(kind: string, row: Raw | null | undefined): ItemNow | nu
     const engagement = id(row.engagement_id);
     const client = id(row.client_id);
     if (!engagement && !client) return { gone: true };
-    return { gone: archived, record: engagement ? "engagement" : "client", recordId: (engagement ?? client)!, folderId: id(row.folder_id), familyId: id(row.family_id) };
+    return { gone: archived, record: engagement ? "engagement" : "client", recordId: (engagement ?? client)!, folderId: id(row.folder_id), familyId: id(row.id) };
   }
   if (kind === "card") {
     const board = id(row.board_id);

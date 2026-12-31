@@ -8,8 +8,9 @@ import { deleteDocumentCategory, readCategories, readDocumentTypes, saveDocument
 import { isGlobalAdmin, type TeamContext } from "./context.ts";
 import { readFormFields, saveFormFields } from "./form-fields.ts";
 import { createEngagementType, deleteEngagementType, readEngagementTypes, updateEngagementType } from "./lists.ts";
-import { readLocaleDrift, readModuleDrift, saveUploadChecks, updateOrganisation } from "./organisation.ts";
+import { readLocaleDrift, readModuleDrift, readSignInImage, saveUploadChecks, updateOrganisation } from "./organisation.ts";
 import { createTeam, deleteTeam, readMembers, readOrganisationAndTeams, readPersonTeams, saveListColumns, saveMembers, saveTeamSettings, updatePersonTeams, updateTeam } from "./teams.ts";
+import { readStorage, saveExtraStorage } from "./storage.ts";
 import { applyTemplateEverywhere, deleteFolderTemplate, readFolderTemplates, saveFolderTemplate } from "./templates.ts";
 
 // Organisation and teams: the entry. It checks who is calling and hands the
@@ -30,6 +31,8 @@ const READS: Record<string, (ctx: TeamContext, url: URL) => Promise<Response>> =
   approval_rules: readApprovalRules,
   approval_rule_options: readApprovalRules,
   form_fields: readFormFields,
+  sign_in_image: readSignInImage,
+  storage: readStorage,
 };
 
 // One table binds each mutation to its handler; each handler checks its own
@@ -48,6 +51,7 @@ const MUTATIONS: Record<string, (ctx: TeamContext) => Promise<Response>> = {
   update_person_teams: updatePersonTeams,
   update_organisation: updateOrganisation,
   save_upload_checks: saveUploadChecks,
+  save_extra_storage: saveExtraStorage,
   create_engagement_type: createEngagementType,
   update_engagement_type: updateEngagementType,
   delete_engagement_type: deleteEngagementType,

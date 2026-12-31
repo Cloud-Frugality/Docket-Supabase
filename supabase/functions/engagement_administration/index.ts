@@ -2,10 +2,9 @@ import { jsonResponse, readPayload } from "../_shared/http.ts";
 import { withAuthorizedCaller } from "../_shared/serve.ts";
 import { isUuid } from "../_shared/validation.ts";
 import { engagementDocumentConfig, type RecordContext } from "../_shared/record-documents.ts";
-import { handleDocumentUrl as sharedDocumentUrl, handleListDocuments as sharedListDocuments } from "../_shared/document-handlers.ts";
+import { handleListDocuments as sharedListDocuments } from "../_shared/document-handlers.ts";
 import { callerTeams, LEVEL_OWN, requirePermission } from "../_shared/permissions.ts";
-import { BULK_ACTIONS, DOWNLOADS_AN_HOUR, RATE_LIMIT_RESPONSE, takeBulkToken, takeDownloadToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
-import { downloadCeilingReached } from "../_shared/admin-events.ts";
+import { BULK_ACTIONS, RATE_LIMIT_RESPONSE, takeBulkToken, takeRateLimitToken } from "../_shared/rate-limit.ts";
 import { handleListEngagements, handleArchivedEngagements, MUTATIONS, ownEngagementRefusal } from "./actions.ts";
 
 Deno.serve((request) =>
@@ -36,12 +35,6 @@ Deno.serve((request) =>
 
     if (action === "documents") {
       return sharedListDocuments(ctx, engagementDocumentConfig(ctx), request, url.searchParams.get("engagementId") ?? "");
-    }
-    if (action === "document_url") {
-      if (!(await takeDownloadToken(ctx.serviceClient, ctx.callerId, downloadCeilingReached(ctx.serviceClient, ctx.callerId, DOWNLOADS_AN_HOUR)))) {
-        return jsonResponse({ error: RATE_LIMIT_RESPONSE.error }, request, RATE_LIMIT_RESPONSE.status);
-      }
-      return sharedDocumentUrl(ctx, engagementDocumentConfig(ctx), request, url.searchParams.get("documentId") ?? "", url.searchParams.get("purpose") === "preview");
     }
     if (action === "archived") return handleArchivedEngagements(ctx, request, url);
     // Anything else falls through to the default listing by clientId.

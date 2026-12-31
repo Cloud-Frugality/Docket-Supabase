@@ -11,6 +11,7 @@ import { ASSISTANT_SETTINGS, assistantSetting, type AssistantSetting } from "../
 import { parseServices, storedServices } from "../_shared/assistant-services.ts";
 import { parseCompany, storedCompany } from "../_shared/company.ts";
 import { parseAccent, storedAccent } from "../_shared/accent.ts";
+import { imageHash, parseSignIn, parseSignInImage, storedSignIn } from "../_shared/sign-in-panel.ts";
 import { NOT_YOURS, SETTING, mayManage, type TeamContext, theOrganisation } from "./context.ts";
 
 // The organisation: its settings and its upload checks.
@@ -90,6 +91,18 @@ export const updateOrganisation = async (ctx: TeamContext): Promise<Response> =>
   // The colour the app is painted in, kept unless sent; null is Docket's blue.
   const accent = payload.accentColour === undefined ? { ok: true as const, accent: storedAccent(org.accent_colour) } : parseAccent(payload.accentColour);
   if (!accent.ok) return jsonResponse({ error: accent.error }, request, 400);
+  // What the app's sign-in card shows beside its form, kept unless sent; its image only when a new one is sent.
+  const keptSignIn = storedSignIn(org.sign_in);
+  let newImage: { image: string; mime: string; hash: string } | null = null;
+  if (payload.signInImage !== undefined && payload.signInImage !== null) {
+    const image = parseSignInImage(payload.signInImage);
+    if (!image.ok) return jsonResponse({ error: image.error }, request, 400);
+    newImage = { image: payload.signInImage as string, mime: image.mime, hash: await imageHash(image.bytes) };
+  }
+  const signIn = payload.signIn === undefined
+    ? { ok: true as const, signIn: { ...keptSignIn, image: newImage?.hash ?? keptSignIn.image } }
+    : parseSignIn(payload.signIn, newImage?.hash ?? keptSignIn.image);
+  if (!signIn.ok) return jsonResponse({ error: signIn.error }, request, 400);
   // Kept unless sent; null switches the automatic delete off.
   const binDays = payload.binRetentionDays === undefined
     ? { ok: true as const, days: typeof org.bin_retention_days === "number" ? org.bin_retention_days : null }
@@ -137,6 +150,7 @@ export const updateOrganisation = async (ctx: TeamContext): Promise<Response> =>
     assistant_services: services.services,
     company: company.company,
     accent_colour: accent.accent,
+    sign_in: signIn.signIn,
     bin_retention_days: binDays.days,
     opened_events_keep_months: openedMonths.months,
   };
@@ -144,7 +158,8 @@ export const updateOrganisation = async (ctx: TeamContext): Promise<Response> =>
   // one transaction: all of it is saved, or none.
   const { error } = await serviceClient.rpc("save_organisation", {
     p_organisation_id: org.id,
-    p_settings: settings,
+    // The image goes in the same transaction, but never into the history below: only its hash, in sign_in.
+    p_settings: newImage ? { ...settings, sign_in_image: newImage } : settings,
     p_upload: upload?.ok ? { types: upload.rules.types, max_mb: upload.rules.maxMb, mime_types: uploadMimeTypes(upload.rules.types) } : null,
     p_country: country,
     p_lock_country: lockCountry,
@@ -188,3 +203,17 @@ export const saveUploadChecks = async (ctx: TeamContext): Promise<Response> => {
   });
   return jsonResponse({ message: "Upload security saved." }, request);
 };
+
+// The image the sign-in card shows, for anyone signed in: the app keeps it to show before the next sign-in.
+export async function readSignInImage(ctx: TeamContext): Promise<Response> {
+  const { request, serviceClient } = ctx;
+  const { data: org, error: orgErr } = await theOrganisation(serviceClient);
+  if (orgErr) return internalError(request, orgErr, "organisation");
+  const { data, error } = await serviceClient
+    .from("organisation_sign_in_images")
+    .select("image, mime, hash")
+    .eq("organisation_id", org.id)
+    .maybeSingle();
+  if (error) return internalError(request, error, "sign-in image");
+  return jsonResponse(data ? { image: data.image, mime: data.mime, hash: data.hash } : { image: null }, request);
+}

@@ -2,6 +2,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.111.0";
 import { getEnvVars } from "../_shared/env.ts";
 import { settleUnchecked, sweepBin, sweepCheckouts, sweepOrphans, TRIM_BATCH, trimHistory } from "../_shared/bin-sweep.ts";
 import { cronAuthorized } from "../_shared/cron-auth.ts";
+import { recordStorage } from "../_shared/storage-night.ts";
 import { WORK_BUDGET_MS } from "../_shared/jobs.ts";
 import type { ServiceClient } from "../_shared/service-client.ts";
 
@@ -17,7 +18,8 @@ const json = (body: unknown, status = 200) =>
 /**
  * The nightly clean-up, called by the database's scheduler and by nobody
  * else: the recycle bin, then uploads that were never filed, lapsed
- * check-outs, and the history that is only kept so long. There is no
+ * check-outs, and the history that is only kept so long; last, the day's
+ * storage is counted (storage-night.ts). There is no
  * signed-in caller, so it is let in by a shared secret (CRON_SECRET) instead
  * of a user's token, and deployed without the gateway's JWT check for the
  * same reason. It takes no input.
@@ -71,5 +73,13 @@ Deno.serve(async (request) => {
     if (went.opened < TRIM_BATCH && went.syncLog < TRIM_BATCH) break;
   }
   console.log("history trimmed", JSON.stringify(trimmed));
-  return json({ deleted, unfiled, unchecked, checkouts, trimmed });
+  // Last, once the bin and unfiled uploads are gone, so the day's count is what stays stored.
+  let storage: Record<string, unknown> | null = null;
+  try {
+    storage = await recordStorage(serviceClient, new Date());
+    console.log("storage counted", JSON.stringify(storage));
+  } catch (storageError) {
+    console.error("storage count:", storageError instanceof Error ? storageError.message : storageError);
+  }
+  return json({ deleted, unfiled, unchecked, checkouts, trimmed, storage });
 });
