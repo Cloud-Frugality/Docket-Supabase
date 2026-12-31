@@ -74,14 +74,18 @@ export async function saveExtraStorage(ctx: TeamContext): Promise<Response> {
       storage_extra_max_gb: maxGb,
       storage_extra_by: callerId,
       storage_extra_at: now,
-      // Room made by more storage ends a grace period; going over again starts a new one. Turning it off keeps
-      // the one running, so switching off and on can't buy endless grace.
-      ...(on ? { storage_full_since: null } : {}),
+      // The grace period is left alone: room made shows at once (the limit counts the extra), and only the
+      // night's count ends it once under. Ending it here let switching on and off buy a fresh one every time.
       updated_at: now,
       updated_by: callerId,
     })
     .eq("id", org.id);
   if (error) return internalError(request, error, "extra storage");
+  // Billed for the most switched on in the day, even if it is off again before the night's count.
+  if (on) {
+    const { error: peakError } = await serviceClient.rpc("note_extra_peak", { p_gb: maxGb });
+    if (peakError) return internalError(request, peakError, "extra storage");
+  }
   await history({
     action: "extra_storage_saved",
     targetKind: "organisation",

@@ -15,9 +15,11 @@ export async function recordStorage(serviceClient: ServiceClient, now: Date): Pr
   const facts = await readStorageFacts(serviceClient);
   const state = storageState(facts, now);
   const today = now.toISOString().slice(0, 10);
-  const { error: dayError } = await serviceClient.from("usage_days").update({ allowance_bytes: state.allowance, extra_on: facts.extraOn, extra_max_gb: facts.extraMaxGb })
-    .eq("day", today);
+  const { error: dayError } = await serviceClient.from("usage_days").update({ allowance_bytes: state.allowance }).eq("day", today);
   if (dayError) throw dayError;
+  // The day's extra storage is the most switched on since the last count, not only what is on now.
+  const { error: peakError } = await serviceClient.rpc("take_extra_peak", { p_day: today });
+  if (peakError) throw peakError;
 
   // Over the limit with nobody having tried to add: the grace period starts tonight. Back under: it ends.
   const over = state.limit !== null && facts.used > state.limit;
